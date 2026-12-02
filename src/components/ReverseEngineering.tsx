@@ -1391,9 +1391,9 @@ export default function ReverseEngineering() {
   }, [teamPayrollMap, teamDataCache, selectedTeam.id, selectedTeam.name, teamRoster, activeTab]);
 
   return (
-    <div className="flex h-full w-full bg-[#0B0D14] overflow-hidden text-gray-200">
-      {/* 좌측 25%: 구단 선택 패널 */}
-      <div className="w-1/4 min-w-[260px] max-w-[320px] border-r border-white/10 bg-[#0E111A] flex flex-col">
+    <div className="flex flex-col lg:flex-row h-full w-full bg-[#0B0D14] overflow-y-auto lg:overflow-hidden text-gray-200">
+      {/* 좌측 25% (모바일에서는 상단 가로 스크롤): 구단 선택 패널 */}
+      <div className="w-full lg:w-1/4 lg:min-w-[260px] lg:max-w-[320px] border-b lg:border-b-0 lg:border-r border-white/10 bg-[#0E111A] flex flex-col shrink-0">
         <div className="p-4 border-b border-white/10 flex flex-col gap-3">
           <div className="flex items-center justify-between">
             <h2 className="text-base font-bold text-white flex items-center gap-2">
@@ -1442,14 +1442,14 @@ export default function ReverseEngineering() {
             </button>
           </div>
         </div>
-        <div className="flex-1 overflow-y-auto p-3 space-y-1.5">
+        <div className="flex lg:flex-col overflow-x-auto lg:overflow-x-hidden lg:overflow-y-auto lg:flex-1 p-3 gap-2 lg:gap-0 lg:space-y-1.5">
           {sortedTeams.map((team) => {
             const isSelected = selectedTeam.id === team.id;
             return (
               <button
                 key={team.id}
                 onClick={() => setSelectedTeam(team)}
-                className={`w-full text-left px-3.5 py-3 rounded-xl transition-all duration-200 cursor-pointer ${
+                className={`shrink-0 w-[180px] lg:w-full text-left px-3.5 py-3 rounded-xl transition-all duration-200 cursor-pointer ${
                   isSelected
                     ? 'bg-gold/15 border border-gold/40 text-white shadow-lg shadow-gold/10'
                     : 'bg-[#131722]/50 border border-white/5 text-gray-400 hover:bg-[#131722] hover:text-white hover:border-white/10'
@@ -1483,7 +1483,7 @@ export default function ReverseEngineering() {
       </div>
 
       {/* 우측 75%: 대시보드 */}
-      <div className="flex-1 flex flex-col h-full overflow-y-auto p-6 gap-6 bg-[#0B0D14]">
+      <div className="flex-1 min-w-0 flex flex-col lg:h-full lg:overflow-y-auto p-4 md:p-6 gap-6 bg-[#0B0D14]">
         {/* 최상단: 인터랙티브 로스터 테이블 */}
         <div className="min-h-[350px] bg-[#131722] border border-white/10 rounded-2xl flex flex-col overflow-hidden shrink-0 shadow-xl">
           <div className="p-4 md:p-5 border-b border-white/10 flex flex-col xl:flex-row xl:items-center justify-between gap-4">
