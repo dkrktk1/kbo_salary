@@ -824,7 +824,7 @@ export default function PlayerReport({ initialPlayerName = "", initialTeam = "" 
             {opsValue !== '데이터 없음' && typeof opsValue === 'number' ? opsValue.toFixed(3) : opsValue}
           </td>
           <td className={`py-3 px-3 text-center text-xs font-mono ${wrcValue === '데이터 없음' ? "text-gray-500" : "text-gray-200"}`}>
-            {wrcValue !== '데이터 없음' && typeof wrcValue === 'number' ? Math.round(wrcValue) : wrcValue}
+            {wrcValue !== '데이터 없음' && typeof wrcValue === 'number' ? wrcValue.toFixed(1) : (!isNaN(parseFloat(String(wrcValue))) ? parseFloat(String(wrcValue)).toFixed(1) : wrcValue)}
           </td>
           <td className={`py-3 px-3 text-center text-xs font-mono ${isoValue === '데이터 없음' ? "text-gray-500" : "text-gray-200"}`}>
             {isoValue !== '데이터 없음' && typeof isoValue === 'number' ? isoValue.toFixed(3) : isoValue}
@@ -862,7 +862,7 @@ export default function PlayerReport({ initialPlayerName = "", initialTeam = "" 
             {opsValue !== '데이터 없음' && typeof opsValue === 'number' ? opsValue.toFixed(3) : opsValue}
           </td>
           <td className={`py-3 px-3 text-center text-xs font-mono ${wrcValue === '데이터 없음' ? "text-gray-500" : "text-gray-200"}`}>
-            {wrcValue !== '데이터 없음' && typeof wrcValue === 'number' ? Math.round(wrcValue) : wrcValue}
+            {wrcValue !== '데이터 없음' && typeof wrcValue === 'number' ? wrcValue.toFixed(1) : (!isNaN(parseFloat(String(wrcValue))) ? parseFloat(String(wrcValue)).toFixed(1) : wrcValue)}
           </td>
           <td className={`py-3 px-3 text-center text-xs font-mono ${isoValue === '데이터 없음' ? "text-gray-500" : "text-gray-200"}`}>
             {isoValue !== '데이터 없음' && typeof isoValue === 'number' ? isoValue.toFixed(3) : isoValue}
@@ -930,7 +930,7 @@ export default function PlayerReport({ initialPlayerName = "", initialTeam = "" 
           {opsValue !== '데이터 없음' && typeof opsValue === 'number' ? opsValue.toFixed(3) : opsValue}
         </td>
         <td className={`py-3 px-3 text-center text-xs font-mono ${wrcValue === '데이터 없음' ? "text-gray-500" : "text-gray-200"}`}>
-          {wrcValue !== '데이터 없음' && typeof wrcValue === 'number' ? Math.round(wrcValue) : wrcValue}
+          {wrcValue !== '데이터 없음' && typeof wrcValue === 'number' ? wrcValue.toFixed(1) : (!isNaN(parseFloat(String(wrcValue))) ? parseFloat(String(wrcValue)).toFixed(1) : wrcValue)}
         </td>
         <td className={`py-3 px-3 text-center text-xs font-mono ${ipValue === '데이터 없음' ? "text-gray-500" : "text-gray-200"}`}>
           {ipValue !== '데이터 없음' && typeof ipValue === 'number' ? (Number.isInteger(ipValue) ? `${ipValue}.0` : ipValue) : ipValue}
@@ -1071,7 +1071,7 @@ export default function PlayerReport({ initialPlayerName = "", initialTeam = "" 
     const wrcVal = latestStat?.["wRC+"];
     const hasWrc = isValidStatNumber(wrcVal);
     const wrcPct = hasWrc ? Math.min(99, Math.max(1, Math.round(((wrcVal! - 60) / 100) * 100))) : null;
-    const wrcRaw = hasWrc ? `${Math.round(wrcVal!)}` : undefined;
+    const wrcRaw = hasWrc ? `${wrcVal!.toFixed(1)}` : undefined;
 
     const isoVal = latestStat?.ISO;
     const hasIso = isValidStatNumber(isoVal);

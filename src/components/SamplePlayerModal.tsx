@@ -358,7 +358,7 @@ export default function SamplePlayerModal({
     (samplePlayer as any).pb9 = isCatcher ? catcherPb9 : undefined;
     (samplePlayer as any).sampleBaseline = {
       war: finalWar,
-      wrcPlus: isPitcher ? undefined : Math.round((0.810 - 0.720) * 250 + 100),
+      wrcPlus: isPitcher ? undefined : Math.round(((0.810 - 0.720) * 250 + 100) * 10) / 10,
       ops: isPitcher ? undefined : 0.810,
       csRate: isCatcher ? catcherCsRate : undefined,
       pb9: isCatcher ? catcherPb9 : undefined,
@@ -367,7 +367,7 @@ export default function SamplePlayerModal({
     };
     (samplePlayer as any).sampleComparison = {
       war: finalWar,
-      wrcPlus: isPitcher ? undefined : Math.round((0.810 - 0.720) * 250 + 100),
+      wrcPlus: isPitcher ? undefined : Math.round(((0.810 - 0.720) * 250 + 100) * 10) / 10,
       ops: isPitcher ? undefined : 0.810,
       csRate: isCatcher ? catcherCsRate : undefined,
       pb9: isCatcher ? catcherPb9 : undefined,

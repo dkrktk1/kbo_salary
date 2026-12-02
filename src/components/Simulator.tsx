@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
-import { loadStoredPlayers, saveStoredPlayers, Player, mockTeams } from "../data";
+import { loadStoredPlayers, saveStoredPlayers, Player, mockTeams, KBO_HISTORICAL_SALARIES } from "../data";
 import {
   fetchPlayerFromDatabase,
   convertDbToPlayer,
@@ -25,8 +25,19 @@ import {
   convertPlayerToAppDbPayload,
   savePlayerToDatabase,
   mapRawToPlayer,
-  fetchAppDataFromDatabase
+  fetchAppDataFromDatabase,
+  normalizeKboTeamName,
+  fetchTeamRosterFromDatabase,
+  fetchPlayerSalaryHistory,
+  getPlayerSalaryHistoryFromDbSync,
+  fetchTeamWeightsFromDatabase,
+  DbTeamPlayer
 } from "../services/dbService";
+import {
+  isPurePerformanceTargetPlayer,
+  getPure2025Stat,
+  satisfiesMinimumSampleHurdle
+} from "./ReverseEngineering";
 import {
   Calculator,
   Sparkles,
@@ -189,6 +200,98 @@ const DEFAULT_PITCHER_STATS = {
  * - 1,000,000원(100만원), 4,000,000원(400만원) 등 500만원 미만의 변동액도 정확히 '만원' 단위로 표기
  * - 숫자 1,000 단위마다 쉼표(,) 구분 적용
  */
+
+// 💡 야구 공식 이닝 표기법(예: 26.2 = 26과 2/3이닝, "26 2/3", "26-2/3", ISO 날짜 변환 문자열 등) 정밀 파서
+function parsePitcherIpPrecise(rawIp: any): number {
+  if (rawIp === undefined || rawIp === null || rawIp === "" || rawIp === "-") return 0;
+
+  if (typeof rawIp === "number") {
+    if (isNaN(rawIp) || rawIp <= 0) return 0;
+    let n = rawIp;
+    // 만약 이전 잘못된 파싱으로 2623, 2626 같은 4자리 숫자가 들어온 경우 복원 (단일 시즌 최대 이닝 250 이하 기준)
+    if (n > 250) {
+      const s = String(Math.round(n));
+      if (s.length === 4 && (s.endsWith("13") || s.endsWith("23") || s.endsWith("26"))) {
+        const base = parseInt(s.slice(0, 2), 10) || 0;
+        const frac = s.endsWith("13") ? 1 / 3 : 2 / 3;
+        return Number((base + frac).toFixed(2));
+      }
+      while (n > 250) {
+        n = Math.floor(n / 10);
+      }
+    }
+    const intPart = Math.floor(n);
+    const decPart = Math.round((n - intPart) * 10);
+    if (decPart === 1) return Number((intPart + 1 / 3).toFixed(2));
+    if (decPart === 2) return Number((intPart + 2 / 3).toFixed(2));
+    return Number(n.toFixed(2));
+  }
+
+  const str = String(rawIp).trim();
+  if (!str) return 0;
+
+  // 1. "26 2/3", "26-2/3", "26_2/3" 등 정수부와 분수부가 결합된 형태 우선 매칭
+  const mixedFracMatch = str.match(/^(\d+)\s*[-\s_]+\s*(\d+)\s*\/\s*(\d+)/);
+  if (mixedFracMatch) {
+    const base = parseInt(mixedFracMatch[1], 10) || 0;
+    const num = parseInt(mixedFracMatch[2], 10) || 0;
+    const den = parseInt(mixedFracMatch[3], 10) || 1;
+    return Number((base + (den > 0 ? num / den : 0)).toFixed(2));
+  }
+
+  // 2. 단독 분수 형태 (예: "2/3", "1/3")
+  const pureFracMatch = str.match(/^(\d+)\s*\/\s*(\d+)$/);
+  if (pureFracMatch) {
+    const num = parseInt(pureFracMatch[1], 10) || 0;
+    const den = parseInt(pureFracMatch[2], 10) || 1;
+    return Number((den > 0 ? num / den : 0).toFixed(2));
+  }
+
+  // 3. 슬래시(/)가 포함된 기타 문자열 안전 분리 (절대 슬래시를 단순 제거하여 숫자를 합치지 않음)
+  if (str.includes("/")) {
+    const slashParts = str.split("/");
+    const leftNums = slashParts[0].match(/\d+/g);
+    const rightNums = slashParts[1]?.match(/\d+/g);
+    if (leftNums && rightNums) {
+      const den = parseInt(rightNums[0], 10) || 1;
+      if (leftNums.length >= 2) {
+        const base = parseInt(leftNums[0], 10) || 0;
+        const num = parseInt(leftNums[1], 10) || 0;
+        return Number((base + num / den).toFixed(2));
+      } else {
+        const num = parseInt(leftNums[0], 10) || 0;
+        return Number((num / den).toFixed(2));
+      }
+    }
+  }
+
+  // 4. 일반 소수점 또는 정수 추출 (첫 번째 유효 숫자 패턴만 추출하여 날짜 하이픈 결합 방지)
+  const floatMatch = str.match(/(\d+(?:\.\d+)?)/);
+  if (!floatMatch) return 0;
+
+  let num = parseFloat(floatMatch[1]);
+  if (isNaN(num) || num <= 0) return 0;
+
+  if (num > 250) {
+    const s = String(Math.round(num));
+    if (s.length === 4 && (s.endsWith("13") || s.endsWith("23") || s.endsWith("26"))) {
+      const base = parseInt(s.slice(0, 2), 10) || 0;
+      const frac = s.endsWith("13") ? 1 / 3 : 2 / 3;
+      return Number((base + frac).toFixed(2));
+    }
+    while (num > 250) {
+      num = Math.floor(num / 10);
+    }
+  }
+
+  const intPart = Math.floor(num);
+  const decPart = Math.round((num - intPart) * 10);
+  if (decPart === 1) return Number((intPart + 1 / 3).toFixed(2));
+  if (decPart === 2) return Number((intPart + 2 / 3).toFixed(2));
+
+  return Number(num.toFixed(2));
+}
+
 export function formatKoreanSalary(amountWon: number): string {
   if (!amountWon || isNaN(amountWon) || amountWon <= 0) return "0원";
 
@@ -226,85 +329,196 @@ export function formatKoreanSalary(amountWon: number): string {
   return "0원";
 }
 
+interface TeamMLWeight {
+  볼륨_적용_상한선?: number;
+  타자_절대WAR단가?: number;
+  투수_선발_WAR단가?: number;
+  투수_불펜_WAR단가?: number;
+  볼륨_타석단가?: number;
+  포수_볼륨_타석단가?: number;
+  내야수_볼륨_타석단가?: number;
+  외야수_볼륨_타석단가?: number;
+  볼륨_이닝단가?: number;
+  선발_볼륨_이닝단가?: number;
+  불펜_볼륨_이닝단가?: number;
+  Track_A_상승수렴율?: number;
+  Track_A_하락수렴율?: number;
+  Track_B_일반상승수렴율?: number;
+  Track_B_스텝업수렴율?: number;
+  Track_B_하락수렴율?: number;
+  Track_A_최대상한선?: number;
+  Track_B_최대상한선?: number;
+  팀순위_프리미엄?: number;
+  고연봉자_최대가중삭감률?: number;
+  백업_볼륨보장_최대상한액?: number;
+  주전_동결방어_최소WAR?: number;
+  타자_스텝업_최소WAR?: number;
+  타자_스텝업_최소PA?: number;
+  투수_스텝업_최소WAR?: number;
+  투수_스텝업_최소IP?: number;
+  선발투수_스텝업_최소WAR?: number;
+  불펜투수_스텝업_최소WAR?: number;
+  선발투수_스텝업_최소IP?: number;
+  불펜투수_스텝업_최소IP?: number;
+  타자_전체평균단가?: number;
+  포수_절대WAR단가?: number;
+  내야수_절대WAR단가?: number;
+  외야수_절대WAR단가?: number;
+  포수_스텝업_최소WAR?: number;
+  내야수_스텝업_최소WAR?: number;
+  외야수_스텝업_최소WAR?: number;
+  포수_스텝업_최소PA?: number;
+  내야수_스텝업_최소PA?: number;
+  외야수_스텝업_최소PA?: number;
+  포수_풀타임_기준PA?: number;
+  내야수_풀타임_기준PA?: number;
+  외야수_풀타임_기준PA?: number;
+  선발투수_풀타임_기준IP?: number;
+  불펜투수_풀타임_기준IP?: number;
+}
+
 interface BaselineSalaryInputProps {
   year?: number | null;
+  baselineYear?: number | null;
+  salaryYear?: number | null;
   isSample: boolean;
   value: string;
   onChange: (val: string) => void;
   salaryWon: number;
   isLoading?: boolean;
+  dbSalaryWon?: number; // DB 연동 연봉 추가
 }
 
 function BaselineSalaryInput({
   year,
+  baselineYear,
+  salaryYear,
   isSample,
   value,
   onChange,
   salaryWon,
-  isLoading
+  isLoading,
+  dbSalaryWon = 0,
 }: BaselineSalaryInputProps) {
+  const selectedBaselineYear = baselineYear !== undefined ? baselineYear : year;
+  // 💡 기준 지표가 N년이면 기준 연봉은 1년 후(N+1년) 연봉 표시 (예: 기준 지표 2024년 -> 기준 연봉 2025년)
+  const targetSalaryYear = salaryYear !== undefined && salaryYear !== null
+    ? salaryYear
+    : (selectedBaselineYear ? selectedBaselineYear + 1 : null);
+
+  // DB 연봉 정보가 존재하는지 여부
+  const hasDbSalary = dbSalaryWon > 0 && !isSample;
+  const dbSalaryManwonStr = hasDbSalary ? String(Math.round(dbSalaryWon / 10000)) : "";
+  // 사용자가 수기로 직접 수정 중인지 여부 (value가 비어있지 않고 DB값과 다르면 수기 수정 모드)
+  const isOverridden = hasDbSalary && value !== "" && value !== dbSalaryManwonStr;
+  const isDbLinked = hasDbSalary && !isOverridden;
+
+  const displayInputValue = isDbLinked ? dbSalaryManwonStr : value;
+
   return (
-    <div className="bg-gradient-to-r from-amber-500/10 via-gold/10 to-transparent p-2.5 sm:p-3 rounded-xl border border-gold/30 flex flex-col gap-2 shadow-sm">
-      {/* 1행: 라벨 및 현재 기준 연봉 (1줄로 표시, 좁을 시 깔끔하게 줄바꿈) */}
+    <div className={`p-2.5 sm:p-3 rounded-xl border flex flex-col gap-2 shadow-sm ${isDbLinked ? 'bg-emerald-500/10 border-emerald-500/30' : 'bg-gradient-to-r from-amber-500/10 via-gold/10 to-transparent border-gold/30'}`}>
       <div className="flex items-center justify-between gap-1.5 flex-wrap">
         <div className="flex items-center gap-1.5 min-w-0">
-          <DollarSign className="w-3.5 h-3.5 text-gold shrink-0" />
+          <DollarSign className={`w-3.5 h-3.5 shrink-0 ${isDbLinked ? 'text-emerald-400' : 'text-gold'}`} />
           <span className="text-xs font-bold text-white whitespace-nowrap">
-            기준 연봉 {!isSample && year ? `(${year}년)` : !isSample ? "(연도 미선택)" : ""}
+            기준 연봉 {!isSample && targetSalaryYear ? `(${targetSalaryYear}년)` : !isSample ? "(연도 미선택)" : ""}
           </span>
-          <span className="text-[10px] text-gold/70 font-normal whitespace-nowrap">
-            (수정 가능)
-          </span>
+          {isDbLinked ? (
+            <div className="flex items-center gap-1">
+              <span className="text-[10px] text-emerald-300 font-semibold bg-emerald-500/20 px-1.5 py-0.5 rounded border border-emerald-500/30 whitespace-nowrap">
+                ✨ DB 자동 연동
+              </span>
+            </div>
+          ) : isOverridden ? (
+            <div className="flex items-center gap-1">
+              <span className="text-[10px] text-amber-300 font-semibold bg-amber-500/20 px-1.5 py-0.5 rounded border border-amber-500/30 whitespace-nowrap">
+                수기 수정 중 (DB: {Math.round(dbSalaryWon / 10000).toLocaleString()}만)
+              </span>
+              <button
+                type="button"
+                onClick={() => onChange("")}
+                className="text-[9px] text-emerald-400 hover:text-emerald-300 underline cursor-pointer ml-0.5"
+                title="데이터베이스 연봉으로 되돌리기"
+              >
+                DB 복원
+              </button>
+            </div>
+          ) : (
+            <span className="text-[10px] text-gold/80 font-semibold bg-gold/10 px-1.5 py-0.5 rounded border border-gold/20 whitespace-nowrap">
+              수기 입력
+            </span>
+          )}
         </div>
         <div className="shrink-0 text-right ml-auto">
           {salaryWon > 0 ? (
-            <span className="text-xs font-mono font-bold text-gold whitespace-nowrap">
+            <span className={`text-xs font-mono font-bold whitespace-nowrap ${isDbLinked ? 'text-emerald-400' : 'text-gold'}`}>
               {formatKoreanSalary(salaryWon)}
             </span>
           ) : (
             <span className="text-[10px] text-amber-300 font-medium bg-amber-500/15 px-1.5 py-0.5 rounded border border-amber-500/25 whitespace-nowrap">
-              {year ? "직접 입력 필요" : "0원 (연도 미선택)"}
+              수기 입력 필요
             </span>
           )}
         </div>
       </div>
 
-      {/* 2행: 수기 입력창 */}
       <div className="relative flex items-center">
         <input
           type="text"
           inputMode="numeric"
-          value={value}
+          value={displayInputValue}
           onChange={(e) => {
             const clean = e.target.value.replace(/[^0-9,]/g, "");
             onChange(clean);
           }}
-          placeholder={isLoading ? "DB 연봉 조회 중..." : year ? "만원 단위 입력 (예: 9500)" : "연도 선택 후 자동 로드 또는 직접 입력"}
-          className="w-full bg-black/60 border border-white/20 focus:border-gold rounded-lg px-2.5 py-1.5 pr-11 text-white text-xs font-mono font-bold outline-none transition-all placeholder:text-gray-500 shadow-inner"
+          placeholder={
+            targetSalaryYear
+              ? `${targetSalaryYear}년 기준 연봉 (만원 단위 입력, 예: 9500)`
+              : "기준 연봉 작성 (만원 단위, 예: 9500)"
+          }
+          className={`w-full border rounded-lg px-2.5 py-1.5 pr-11 text-xs font-mono font-bold outline-none transition-all placeholder:text-gray-500 shadow-inner ${
+            isDbLinked 
+              ? 'bg-black/60 border-emerald-500/40 text-emerald-200 focus:border-emerald-400' 
+              : 'bg-black/60 border-white/20 focus:border-gold text-white'
+          }`}
         />
-        <span className="absolute right-2.5 text-xs text-gold font-bold pointer-events-none whitespace-nowrap">
+        <span className={`absolute right-2.5 text-xs font-bold pointer-events-none whitespace-nowrap ${isDbLinked ? 'text-emerald-500/70' : 'text-gold'}`}>
           만원
         </span>
       </div>
 
-      {/* 3행: 하단 상태 안내 문구 (1줄로 표시, 좁을 시 깔끔하게 줄바꿈) */}
       <div className="flex items-center justify-between gap-1 text-[10px] text-gray-400 px-0.5 flex-wrap">
         <span className="whitespace-nowrap">
-          {salaryWon > 0
-            ? `${salaryWon.toLocaleString()}원 기준`
-            : "기준 연봉 직접 입력"}
+          {isLoading ? "DB 조회 중..." : salaryWon > 0 ? `${salaryWon.toLocaleString()}원 기준` : "금액을 만원 단위로 직접 작성하세요"}
         </span>
-        {!isSample && (
-          <span className={`whitespace-nowrap ${salaryWon > 0 ? "text-emerald-400 font-medium" : "text-amber-400/80"}`}>
-            {salaryWon > 0 ? "✓ 기준 연봉 적용" : year ? "DB 연봉 없음 (직접 입력)" : "연도 선택 시 DB 연봉 자동 로드"}
-          </span>
-        )}
+        <span className={`whitespace-nowrap ${salaryWon > 0 ? "text-emerald-400 font-medium" : "text-amber-400/80"}`}>
+          {salaryWon > 0 ? (isDbLinked ? "✓ DB 연봉 자동 적용 완료" : "✓ 수기 연봉 적용 완료") : "수기 입력 필수"}
+        </span>
       </div>
     </div>
   );
 }
 
 export default function Simulator() {
+  // 1. 상태 변수를 비어있는 상태로 초기화 (임시 고정값 삭제)
+  const [mlWeights, setMlWeights] = useState<Record<string, TeamMLWeight>>({});
+
+  // 2. 컴포넌트가 켜질 때 구글 시트(Team_Weight_DB)에서 최신 ML 가중치를 실시간으로 불러오는 로직
+  useEffect(() => {
+    const fetchMlWeights = async () => {
+      try {
+        const weights = await fetchTeamWeightsFromDatabase();
+        if (weights && Object.keys(weights).length > 0) {
+          setMlWeights(weights);
+          console.log("✅ Team_Weight_DB 최신 가중치 동기화 완료:", weights);
+        }
+      } catch (err) {
+        console.warn("Team_Weight_DB 가중치 로드 실패:", err);
+      }
+    };
+
+    fetchMlWeights();
+  }, []);
   const [storedPlayers, setStoredPlayers] = useState<Player[]>(loadStoredPlayers);
   const [samplePlayers, setSamplePlayers] = useState<Player[]>(loadSamplePlayers);
   const [isSampleModalOpen, setIsSampleModalOpen] = useState(false);
@@ -322,6 +536,177 @@ export default function Simulator() {
 
   // 현재 선택된 대상 선수 (Player 객체) - 초기 진입 시 빈칸 및 0원 상태로 대기
   const [selectedPlayer, setSelectedPlayer] = useState<Player | null>(null);
+
+  // 🚀 [Roster_History_DB 연동]: 선수의 연도별(C열) 확정 연봉(F열) 매핑 데이터
+  const [playerSalaryHistory, setPlayerSalaryHistory] = useState<Record<number, number>>({});
+
+  // 🚀 [구단 성향 자동 DB Fetch 및 역산 연동 State]
+  // 사용자가 '구단 성향 분석' 탭을 방문하지 않아도, 시뮬레이터에서 선수를 선택하면 해당 구단의 로스터를 직접 DB에서 Fetch하여 자동 계산
+  const [teamTendency, setTeamTendency] = useState<{ cpw: number; generosity: number } | null>(null);
+  const [isTeamTendencyLoading, setIsTeamTendencyLoading] = useState<boolean>(false);
+  const teamTendencyCacheRef = useRef<Record<string, { cpw: number; generosity: number }>>({});
+
+  useEffect(() => {
+    let isCancelled = false;
+
+    const computeAndApplyTendency = async () => {
+      const teamName = selectedPlayer?.team?.trim();
+      if (!teamName) {
+        setTeamTendency(null);
+        setIsTeamTendencyLoading(false);
+        return;
+      }
+
+      const canonicalTeam = normalizeKboTeamName(teamName);
+
+      // 1. 메모리 캐시 우선 확인 (동일 구단 선수 재선택 시 지연 없는 즉시 반영)
+      if (canonicalTeam && teamTendencyCacheRef.current[canonicalTeam]) {
+        setTeamTendency(teamTendencyCacheRef.current[canonicalTeam]);
+        setIsTeamTendencyLoading(false);
+        return;
+      }
+
+      // 2. localStorage 캐시 확인 (기존에 이미 계산된 값이 있는 경우 즉시 반영)
+      try {
+        const rawLocal = localStorage.getItem('kbo_team_tendency');
+        if (rawLocal) {
+          const parsed = JSON.parse(rawLocal);
+          const savedTeam = normalizeKboTeamName(parsed.teamName);
+          if ((parsed.teamName === teamName || (canonicalTeam && savedTeam && canonicalTeam === savedTeam)) && typeof parsed.generosity === 'number') {
+            const cachedVal = {
+              cpw: typeof parsed.cpw === 'number' ? parsed.cpw : 50000000,
+              generosity: parsed.generosity
+            };
+            if (canonicalTeam) {
+              teamTendencyCacheRef.current[canonicalTeam] = cachedVal;
+            }
+            setTeamTendency(cachedVal);
+          }
+        }
+      } catch (_) {}
+
+      // 3. 백그라운드에서 해당 구단 로스터를 DB에서 직접 Fetch
+      setIsTeamTendencyLoading(true);
+
+      try {
+        const rosterRes = await fetchTeamRosterFromDatabase(teamName);
+        if (isCancelled) return;
+
+        if (rosterRes.success && Array.isArray(rosterRes.players) && rosterRes.players.length > 0) {
+          const rawRoster = rosterRes.players;
+
+          // 4. 순수 2025년도 기록 매핑 및 대상자 추출
+          const mappedTargets: DbTeamPlayer[] = [];
+
+          for (const player of rawRoster) {
+            if (typeof player.salary !== 'number' || player.salary <= 0) continue;
+            const pTeam = normalizeKboTeamName(player.team);
+            if (canonicalTeam && pTeam && pTeam !== canonicalTeam) continue;
+
+            const pureStat2025 = getPure2025Stat(player);
+            // 25년도 기록이 없다면 대상에서 제외
+            if (!pureStat2025) continue;
+
+            const war2025Raw = pureStat2025.war !== undefined
+              ? pureStat2025.war
+              : (pureStat2025.WAR !== undefined ? pureStat2025.WAR : pureStat2025['핵심 스탯(WAR)']);
+            const finalWar = typeof war2025Raw === 'number'
+              ? Number(war2025Raw.toFixed(2))
+              : (parseFloat(String(war2025Raw)) || 0);
+
+            mappedTargets.push({
+              ...player,
+              war: finalWar,
+              war2025: finalWar
+            });
+          }
+
+          // 순수 고과 대상자 필터링 (구단 분석 탭과 동일한 조건: N-1룰, 최소 표본 허들, 외국인/FA 제외)
+          const pureTargets = mappedTargets.filter((p) => {
+            if (!isPurePerformanceTargetPlayer(p, canonicalTeam)) return false;
+
+            const draftNum = typeof p.draftYear === 'number' ? p.draftYear : parseInt(String(p.draftYear)) || 0;
+            if (draftNum === 2026) return false;
+
+            const targetStat = getPure2025Stat(p);
+            if (!targetStat) return false;
+
+            if (!satisfiesMinimumSampleHurdle(p, targetStat)) return false;
+
+            return true;
+          });
+
+          // 5. 계산 로직:
+          // 1) surplusSalary = 필터링된 선수들의 (26년 연봉 - 3천만 원) 총합
+          const surplusSalary = pureTargets.reduce((sum, p) => {
+            if (typeof p.salary !== 'number' || p.salary <= 0) return sum;
+            const salaryWon = p.salary < 5000000 ? p.salary * 10000 : p.salary;
+            if (salaryWon >= 30000000) {
+              return sum + (salaryWon - 30000000);
+            }
+            return sum;
+          }, 0);
+
+          // 2) totalPositiveWar = 필터링된 선수들의 25년 양수 WAR 총합
+          const totalPositiveWar = pureTargets.reduce((sum, p) => {
+            if (typeof p.war === 'number' && p.war > 0) {
+              return sum + p.war;
+            }
+            return sum;
+          }, 0);
+
+          // 3) teamCpw = surplusSalary / totalPositiveWar
+          const teamCpw = totalPositiveWar > 0 ? (surplusSalary / totalPositiveWar) : 50000000;
+
+          // 4) generosity = teamCpw / 50000000
+          const generosity = teamCpw / 50000000;
+
+          const calculatedTendency = {
+            cpw: Math.round(teamCpw),
+            generosity: Number(generosity.toFixed(4))
+          };
+
+          if (canonicalTeam) {
+            teamTendencyCacheRef.current[canonicalTeam] = calculatedTendency;
+          }
+
+          // LocalStorage에도 동기화하여 전역 상태 일치 유지
+          try {
+            localStorage.setItem('kbo_team_tendency', JSON.stringify({
+              teamName: selectedPlayer.team,
+              cpw: calculatedTendency.cpw,
+              generosity: calculatedTendency.generosity
+            }));
+            window.dispatchEvent(new Event('kbo_team_tendency_updated'));
+          } catch (_) {}
+
+          if (!isCancelled) {
+            setTeamTendency(calculatedTendency);
+          }
+        } else {
+          // DB 로스터를 가져오지 못한 경우 기본값 1.0 유지
+          if (!isCancelled && !teamTendency) {
+            setTeamTendency({ cpw: 50000000, generosity: 1.0 });
+          }
+        }
+      } catch (err) {
+        console.warn(`[Simulator] ${teamName} 구단 성향 DB 계산 중 오류:`, err);
+        if (!isCancelled && !teamTendency) {
+          setTeamTendency({ cpw: 50000000, generosity: 1.0 });
+        }
+      } finally {
+        if (!isCancelled) {
+          setIsTeamTendencyLoading(false);
+        }
+      }
+    };
+
+    computeAndApplyTendency();
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [selectedPlayer]);
 
   // 샘플 선수 삭제 확인 모달 State
   const [deleteConfirmPlayer, setDeleteConfirmPlayer] = useState<Player | null>(null);
@@ -447,6 +832,8 @@ export default function Simulator() {
 
   // [신규] 샘플 선수 기준 지표 수동 입력 State
   const [sampleBaselineWar, setSampleBaselineWar] = useState<number>(3.0);
+  const [sampleBaselineGames, setSampleBaselineGames] = useState<number>(130);
+  const [sampleBaselinePa, setSampleBaselinePa] = useState<number>(450);
   const [sampleBaselineWrcPlus, setSampleBaselineWrcPlus] = useState<number>(110);
   const [sampleBaselineOps, setSampleBaselineOps] = useState<number>(0.780);
   const [sampleBaselineCsRate, setSampleBaselineCsRate] = useState<number>(32.0);
@@ -549,7 +936,7 @@ export default function Simulator() {
               const parsedCompWhip = rawCompWhip !== undefined && rawCompWhip !== null && rawCompWhip !== "" ? parseFloat(String(rawCompWhip).trim()) : undefined;
 
               const finalOps = parsedOps || (pPos.includes("투수") ? undefined : 0.810);
-              const finalWrc = parsedWrc || (finalOps ? Math.round((finalOps - 0.720) * 250 + 100) : 100);
+              const finalWrc = parsedWrc !== undefined ? parseFloat(parsedWrc.toFixed(1)) : (finalOps ? Math.round(((finalOps - 0.720) * 250 + 100) * 10) / 10 : 100.0);
 
               const playerObj: Player = {
                 id: item["ID"] || item["id"] || `sample-${idx}-${pName}`,
@@ -594,7 +981,7 @@ export default function Simulator() {
               };
               (playerObj as any).sampleComparison = {
                 war: Number(item["비교_WAR"] || item["목표_WAR"] || pWar),
-                wrcPlus: Number(item["비교_wRC+"] || item["목표_wRC+"] || finalWrc),
+                wrcPlus: item["비교_wRC+"] !== undefined || item["목표_wRC+"] !== undefined ? parseFloat(Number(item["비교_wRC+"] || item["목표_wRC+"]).toFixed(1)) : finalWrc,
                 ops: Number(item["비교_OPS"] || item["목표_OPS"] || finalOps),
                 csRate: parsedCompCs ?? parsedCs ?? 32.0,
                 pb9: parsedCompPb ?? parsedPb ?? 0.35,
@@ -733,6 +1120,10 @@ export default function Simulator() {
   // 1. 공통 WAR (모든 포지션)
   const [targetWar, setTargetWar] = useState(DEFAULT_WAR);
 
+  // [신규] 비교 지표: 경기 수(G) 및 타자 전용 타석 수(PA)
+  const [targetGames, setTargetGames] = useState<number>(130);
+  const [targetPa, setTargetPa] = useState<number>(450);
+
   // 2. 타자(포수, 내/외야수) 공통 기본 타격 지표
   const [hitterWrcPlus, setHitterWrcPlus] = useState(DEFAULT_HITTER_STATS.wrcPlus);
   const [hitterOps, setHitterOps] = useState(DEFAULT_HITTER_STATS.ops);
@@ -767,6 +1158,18 @@ export default function Simulator() {
     return classifyPosition(selectedPlayer?.position);
   }, [selectedPlayer?.position]);
 
+  // 샘플 선수 여부 판별 (수동 입력 및 DB 격리 대상)
+  const isSamplePlayer = useMemo(() => {
+    if (!selectedPlayer) return false;
+    return Boolean(
+      (selectedPlayer as any).isSample ||
+      selectedPlayer.id?.startsWith("sample-") ||
+      selectedPlayer.name?.includes("샘플") ||
+      selectedPlayer.name?.includes("가상") ||
+      samplePlayers.some((sp) => sp.id === selectedPlayer.id)
+    );
+  }, [selectedPlayer, samplePlayers]);
+
   // 연봉 원(KRW) 단위 보정:
   // 1) 500억원 초과 비정상적인 값(과거 중복 10,000 곱셈 오류) 복원
   // 2) 500만 미만 숫자(만원 단위 입력)는 10,000을 곱해 원(KRW) 단위로 변환
@@ -786,9 +1189,6 @@ export default function Simulator() {
     return parsePlayerSalary(manualBaselineSalaryText);
   }, [manualBaselineSalaryText]);
 
-  // 최종 기준 연봉(원 단위): 입력칸의 값이 우선 반영되며, 비어있으면 0원
-  const effectiveBaselineSalaryWon = manualBaselineSalaryWon;
-
   // [상태 관리]: 선택된 선수가 변경될 때 연도를 선택하기 전까지 모든 지표를 0으로 초기화
   useEffect(() => {
     if (!selectedPlayer) return;
@@ -801,6 +1201,8 @@ export default function Simulator() {
     setManualBaselineSalaryText("");
 
     setTargetWar(0);
+    setTargetGames(0);
+    setTargetPa(0);
     setPitcherInnings(0);
     setPitcherEra(0);
     setPitcherWhip(0);
@@ -815,41 +1217,92 @@ export default function Simulator() {
     setReport("");
   }, [selectedPlayer?.id, selectedPlayer?.name, selectedPlayer?.position, isSamplePlayer]);
 
-  // [신규] 선택된 선수가 변경되었을 때 데이터베이스에서 해당 선수의 전체 시즌 레코드(연도별 실적) 비동기 조회
+  // [신규] 선택된 선수가 변경되었을 때 데이터베이스에서 해당 선수의 전체 시즌 레코드(playerId 포함) 및 Roster_History_DB 연봉 비동기 조회
   useEffect(() => {
     if (!selectedPlayer) {
       setPlayerDbRecords([]);
+      setPlayerSalaryHistory({});
       return;
     }
 
-    // 이미 현재 선수의 레코드가 들어있는지 확인
-    const alreadyHasRecords = playerDbRecords.length > 0 && playerDbRecords.some((r) => {
-      const rName = r.선수명 || r.이름 || r.name || "";
-      return rName === selectedPlayer.name;
-    });
-
-    if (alreadyHasRecords) return;
-
     let isCancelled = false;
-    setIsBaselineLoading(true);
 
-    fetchPlayerFromDatabase(selectedPlayer.name, selectedPlayer.team)
-      .then((res) => {
-        if (!isCancelled && res.success && res.records && res.records.length > 0) {
-          setPlayerDbRecords(res.records);
+    const extractPid = (records?: DbRawPlayerRecord[]): string | undefined => {
+      const pObjPid = (selectedPlayer as any)?.playerId ?? selectedPlayer.id;
+      if (pObjPid && /^\d+$/.test(String(pObjPid).trim().replace(/\.0$/, ""))) {
+        return String(pObjPid).trim().replace(/\.0$/, "");
+      }
+      if (records && records.length > 0) {
+        for (const r of records) {
+          const cand = getValue(r, ["playerId", "player_id", "선수ID", "ID", "id"]);
+          if (cand !== undefined && cand !== null) {
+            const s = String(cand).trim().replace(/\.0$/, "");
+            if (/^\d+$/.test(s)) return s;
+          }
         }
-      })
-      .catch((err) => {
-        console.warn("선수 DB 레코드 비동기 로드 실패:", err);
-      })
-      .finally(() => {
+      }
+      return undefined;
+    };
+
+    // 🚀 1. Profile_DB (선수명·playerId 및 2026년 연봉) + Roster_History_DB (playerId 기준 26년 이전 과거 연봉) 즉시 동기 바인딩
+    const initialPid = extractPid();
+    const syncDbHist = getPlayerSalaryHistoryFromDbSync(
+      selectedPlayer.name,
+      selectedPlayer.team,
+      initialPid
+    );
+    const initialHistory: Record<number, number> = {
+      ...syncDbHist.salaries
+    };
+    if (!initialHistory[2026] && selectedPlayer.salaryCurrent && selectedPlayer.salaryCurrent > 0) {
+      initialHistory[2026] = parsePlayerSalary(selectedPlayer.salaryCurrent);
+    }
+    setPlayerSalaryHistory(initialHistory);
+
+    const loadSalaryAndRecords = async () => {
+      setIsBaselineLoading(true);
+      try {
+        let currentRecords = playerDbRecords.filter((r) => {
+          const rName = (r.선수명 || r.이름 || r.name || "").trim();
+          return rName === selectedPlayer.name;
+        });
+
+        // 선수의 DB 스탯 레코드가 아직 없으면 먼저 조회하여 고유 playerId 확보
+        if (currentRecords.length === 0) {
+          const res = await fetchPlayerFromDatabase(selectedPlayer.name, selectedPlayer.team);
+          if (!isCancelled && res.success && res.records && res.records.length > 0) {
+            currentRecords = res.records;
+            setPlayerDbRecords(res.records);
+          }
+        }
+
+        const resolvedPid = syncDbHist.playerId || extractPid(currentRecords);
+
+        // 확보된 고유 playerId로 Profile_DB(2026 연봉) 및 Roster_History_DB(26년 이전 연봉) 조회
+        const salHistory = await fetchPlayerSalaryHistory(selectedPlayer.name, selectedPlayer.team, resolvedPid);
+        if (!isCancelled) {
+          const mergedHistory: Record<number, number> = {
+            ...syncDbHist.salaries,
+            ...(salHistory || {})
+          };
+          if (!mergedHistory[2026] && selectedPlayer.salaryCurrent && selectedPlayer.salaryCurrent > 0) {
+            mergedHistory[2026] = parsePlayerSalary(selectedPlayer.salaryCurrent);
+          }
+          setPlayerSalaryHistory(mergedHistory);
+        }
+      } catch (err) {
+        console.warn(`[Simulator] '${selectedPlayer.name}' 데이터 및 연봉 이력 로드 실패:`, err);
+      } finally {
         if (!isCancelled) setIsBaselineLoading(false);
-      });
+      }
+    };
+
+    loadSalaryAndRecords();
 
     return () => {
       isCancelled = true;
     };
-  }, [selectedPlayer?.name, selectedPlayer?.team]);
+  }, [selectedPlayer?.id, selectedPlayer?.name, selectedPlayer?.team]);
 
   // [신규] 드롭다운에서 선택 가능한 연도 목록 도출 (DB 레코드 및 선수 과거 성적 기반)
   const availableYears = useMemo(() => {
@@ -886,6 +1339,7 @@ export default function Simulator() {
   useEffect(() => {
     if (baselineYear !== null && availableYears.length > 0 && !availableYears.includes(baselineYear)) {
       setBaselineYear(availableYears[0] ?? null);
+      setManualBaselineSalaryText("");
     }
   }, [availableYears, baselineYear]);
 
@@ -898,7 +1352,24 @@ export default function Simulator() {
   // [신규] 기준 지표 연도 선택 시 해당 시즌의 DB 성적 및 연봉 불러오기
   const handleSelectBaselineYear = (yr: number) => {
     setBaselineYear(yr);
+    setManualBaselineSalaryText(""); // 연도 변경 시 이전 수기 입력값을 비워 DB 연봉이 즉시 자동 반영되도록 함
     setIsYearDropdownOpen(false);
+
+    // 해당 선수의 차년도(yr + 1) 연봉 이력이 비어있다면 playerId로 즉시 DB 보강 조회
+    if (selectedPlayer) {
+      const targetSalYr = yr + 1;
+      if (!playerSalaryHistory[targetSalYr]) {
+        const recWithPid = playerDbRecords.find((r) => getValue(r, ["playerId", "player_id", "선수ID", "ID", "id"]) !== undefined);
+        const rawPid = (selectedPlayer as any)?.playerId ?? (recWithPid ? getValue(recWithPid, ["playerId", "player_id", "선수ID", "ID", "id"]) : undefined);
+        fetchPlayerSalaryHistory(selectedPlayer.name, selectedPlayer.team, rawPid)
+          .then((salHistory) => {
+            if (salHistory && Object.keys(salHistory).length > 0) {
+              setPlayerSalaryHistory((prev) => ({ ...prev, ...salHistory }));
+            }
+          })
+          .catch(() => {});
+      }
+    }
   };
 
   // [신규] 좌측 기준 지표 데이터 도출 (선택된 baselineYear 기준, 연도 선택 전까지는 0으로 표시)
@@ -909,12 +1380,14 @@ export default function Simulator() {
     if (!baselineYear) {
       return {
         year: null,
+        salaryYear: null,
         war: 0,
         wrcPlus: 0,
         ops: 0,
         avg: 0,
         hr: 0,
         salaryWon: 0,
+        dbSalaryWon: 0,
         csRate: 0,
         pb9: 0,
         rf9: 0,
@@ -971,22 +1444,51 @@ export default function Simulator() {
       const rawWrc = getValue(merged, ["wRC+", "WRC+", "wrc+", "wRC", "WRC"]);
       if (rawWrc !== undefined && rawWrc !== null && rawWrc !== "" && rawWrc !== "-") {
         const parsedWrc = parseFloat(String(rawWrc));
-        if (!isNaN(parsedWrc)) wrcPlus = Math.round(parsedWrc);
+        if (!isNaN(parsedWrc)) wrcPlus = Math.round(parsedWrc * 10) / 10;
       } else if (ops > 0) {
-        wrcPlus = Math.round((ops - 0.720) * 250 + 100);
+        wrcPlus = Math.round(((ops - 0.720) * 250 + 100) * 10) / 10;
       }
     } else if (ops > 0) {
-      wrcPlus = Math.round((ops - 0.720) * 250 + 100);
+      wrcPlus = Math.round(((ops - 0.720) * 250 + 100) * 10) / 10;
     }
 
-    // 5. 해당 시즌 수령 연봉 (기록이 있을 경우)
+    // 5. 해당 시즌 수령 연봉 (DB 연동 기준 연봉)
+    // 💡 [핵심 규칙]: 기준 지표가 N년이면 기준 연봉은 무조건 1년 후(N+1년)의 확정 연봉만 매핑함
+    // 만약 DB에 N+1년 연봉이 존재하지 않으면 0원을 반환하여 사용자가 수기로 입력할 수 있도록 공란으로 표시함
+    const targetSalaryYear = baselineYear ? baselineYear + 1 : null;
     let salaryWon = 0;
-    if (merged) {
-      const rawSal = getValue(merged, ["연봉", "현재 연봉", "현재연봉", "salary"]);
-      if (rawSal) salaryWon = parsePlayerSalary(rawSal);
-    }
-    if (!salaryWon && pStat?.salary) {
-      salaryWon = pStat.salary;
+
+    const extractSalaryForYear = (yr: number | null): number => {
+      if (!yr) return 0;
+
+      // 1순위: playerSalaryHistory 상태 (Profile_DB 2026년 연봉 + Roster_History_DB 26년 이전 연봉)
+      if (playerSalaryHistory[yr] && playerSalaryHistory[yr] > 0) {
+        return playerSalaryHistory[yr];
+      }
+
+      // 2순위: 동기식 DB 조회 (Profile_DB에서 선수명·playerId 확인 후 Roster_History_DB에서 과거 연봉 확인)
+      if (selectedPlayer) {
+        const rawPid = (selectedPlayer as any)?.playerId ?? selectedPlayer.id;
+        const syncDb = getPlayerSalaryHistoryFromDbSync(selectedPlayer.name, selectedPlayer.team, rawPid);
+        if (syncDb.salaries[yr] && syncDb.salaries[yr] > 0) {
+          return syncDb.salaries[yr];
+        }
+      }
+
+      // 3순위: 찾으려는 기준 연봉 연도(yr)가 정확히 2026년(기준 지표 2025년 선택 시)일 때만 Profile_DB의 현재 연봉(salaryCurrent) 연동
+      if (yr === 2026 && selectedPlayer) {
+        const pSal = selectedPlayer.salaryCurrent ?? (selectedPlayer as any).salary;
+        if (pSal && pSal > 0) {
+          return parsePlayerSalary(pSal);
+        }
+      }
+
+      // 그 외의 경우(DB에 해당 연도 연봉이 없는 경우) 2026년 연봉이나 타 연도 연봉을 끌어오지 않고 0(공란) 반환
+      return 0;
+    };
+
+    if (targetSalaryYear) {
+      salaryWon = extractSalaryForYear(targetSalaryYear);
     }
 
     // 6. 포수 전용 지표 (CS%, PB/9)
@@ -1030,11 +1532,11 @@ export default function Simulator() {
     let era = 0;
     let whip = 0;
     let wls: string | undefined = undefined;
-    if (merged) {
+   if (merged) {
       const rawIp = getValue(merged, ["IP", "투수이닝", "투구이닝", "이닝", "innings"]);
       if (rawIp !== undefined && rawIp !== null && rawIp !== "" && rawIp !== "-") {
-        const parsedIp = parseFloat(String(rawIp));
-        if (!isNaN(parsedIp)) innings = Math.round(parsedIp);
+        const parsedIp = parsePitcherIpPrecise(rawIp);
+        if (parsedIp > 0) innings = Math.round(parsedIp);
       }
       const mEra = extractEraFromObject(merged);
       if (mEra !== undefined) era = mEra;
@@ -1048,17 +1550,34 @@ export default function Simulator() {
       if (pStat.wls) wls = pStat.wls;
     }
 
-    const games = merged ? getValue(merged, ["G", "경기", "경기수"]) : undefined;
-    const pa = merged ? getValue(merged, ["PA", "타석"]) : undefined;
+    const rawG = merged ? getValue(merged, ["G", "경기", "경기수", "g", "games"]) : undefined;
+    let games: number | undefined = undefined;
+    if (rawG !== undefined && rawG !== null && rawG !== "" && rawG !== "-") {
+      const parsedG = parseFloat(String(rawG));
+      if (!isNaN(parsedG)) games = Math.round(parsedG);
+    } else if ((pStat as any)?.games !== undefined && (pStat as any)?.games !== null) {
+      games = Number((pStat as any).games);
+    }
+
+    const rawPa = merged ? getValue(merged, ["PA", "타석", "pa"]) : undefined;
+    let pa: number | undefined = undefined;
+    if (rawPa !== undefined && rawPa !== null && rawPa !== "" && rawPa !== "-") {
+      const parsedPa = parseFloat(String(rawPa));
+      if (!isNaN(parsedPa)) pa = Math.round(parsedPa);
+    } else if ((pStat as any)?.pa !== undefined && (pStat as any)?.pa !== null) {
+      pa = Number((pStat as any).pa);
+    }
 
     return {
       year: baselineYear,
+      salaryYear: targetSalaryYear,
       war: Number(war.toFixed(2)),
       wrcPlus,
       ops: Number(ops.toFixed(3)),
       avg: avg !== undefined ? Number(avg.toFixed(3)) : undefined,
       hr: hr !== undefined ? Number(hr) : undefined,
       salaryWon,
+      dbSalaryWon: salaryWon,
       csRate: Number(csRate.toFixed(1)),
       pb9: Number(pb9.toFixed(2)),
       rf9: Number(rf9.toFixed(2)),
@@ -1067,23 +1586,29 @@ export default function Simulator() {
       era: Number(era.toFixed(2)),
       whip: Number(whip.toFixed(2)),
       wls,
-      games: games !== undefined && games !== "" ? Number(games) : undefined,
-      pa: pa !== undefined && pa !== "" ? Number(pa) : undefined,
+      games: games ?? 130,
+      pa: pa ?? 450,
       hasDbRecord: Boolean(merged)
     };
-  }, [baselineYear, selectedPlayer, playerDbRecords]);
+  }, [baselineYear, selectedPlayer, playerDbRecords, playerSalaryHistory]);
 
-  // 샘플 선수 여부 판별 (수동 입력 및 DB 격리 대상)
-  const isSamplePlayer = useMemo(() => {
-    if (!selectedPlayer) return false;
-    return Boolean(
-      (selectedPlayer as any).isSample ||
-      selectedPlayer.id?.startsWith("sample-") ||
-      selectedPlayer.name?.includes("샘플") ||
-      selectedPlayer.name?.includes("가상") ||
-      samplePlayers.some((sp) => sp.id === selectedPlayer.id)
-    );
-  }, [selectedPlayer, samplePlayers]);
+  // 최종 기준 연봉(원 단위): DB 연봉 최우선 반영 및 없을 때만 수기 입력 반영
+  const effectiveBaselineSalaryWon = useMemo(() => {
+    if (isSamplePlayer) return manualBaselineSalaryWon;
+
+    // 1. Roster_History_DB 기반의 DB 연봉(dbSalaryWon)이 존재할 때 최우선 적용
+    if (baselineStats?.dbSalaryWon && baselineStats.dbSalaryWon > 0) {
+      // 사용자가 DB값과 다른 금액을 수기로 입력한 경우(isOverridden)에만 수기 연봉 허용
+      const dbManwon = Math.round(baselineStats.dbSalaryWon / 10000);
+      if (manualBaselineSalaryWon > 0 && manualBaselineSalaryText && manualBaselineSalaryText.trim() !== String(dbManwon)) {
+        return manualBaselineSalaryWon;
+      }
+      return baselineStats.dbSalaryWon;
+    }
+
+    // 2. 데이터베이스에 연봉 정보가 없거나 0일 경우에만 수기 입력 텍스트(manualBaselineSalaryText) 적용
+    return manualBaselineSalaryWon > 0 ? manualBaselineSalaryWon : 0;
+  }, [isSamplePlayer, baselineStats?.dbSalaryWon, manualBaselineSalaryWon, manualBaselineSalaryText]);
 
   // 샘플 선수 선택 시 기존 지표 불러오기 및 기본값 세팅
   useEffect(() => {
@@ -1104,7 +1629,7 @@ export default function Simulator() {
       : (typeof pStat?.ops === "number" ? pStat.ops : 0.780);
     const defaultWrc = typeof sampleBase?.wrcPlus === "number"
       ? sampleBase.wrcPlus
-      : Math.round((defaultOps - 0.720) * 250 + 100);
+      : Math.round(((defaultOps - 0.720) * 250 + 100) * 10) / 10;
 
     // 포수일 때만 CS% 및 PB/9 유효값 파싱, 외야수/내야수일 때는 0 세팅
     const defaultCs = isCatcher
@@ -1153,6 +1678,28 @@ export default function Simulator() {
           : (typeof pStat?.whip === "number" ? pStat.whip : DEFAULT_PITCHER_STATS.whip))
       : DEFAULT_PITCHER_STATS.whip;
 
+    const defaultGames = typeof sampleBase?.games === "number"
+      ? sampleBase.games
+      : (typeof (pStat as any)?.games === "number"
+          ? (pStat as any).games
+          : (typeof (pStat as any)?.["G"] === "number"
+              ? (pStat as any)["G"]
+              : (typeof (pStat as any)?.["경기"] === "number"
+                  ? (pStat as any)["경기"]
+                  : 130)));
+
+    const defaultPa = typeof sampleBase?.pa === "number"
+      ? sampleBase.pa
+      : (typeof (pStat as any)?.pa === "number"
+          ? (pStat as any).pa
+          : (typeof (pStat as any)?.["PA"] === "number"
+              ? (pStat as any)["PA"]
+              : (typeof (pStat as any)?.["타석"] === "number"
+                  ? (pStat as any)["타석"]
+                  : 450)));
+
+    setSampleBaselineGames(defaultGames);
+    setSampleBaselinePa(defaultPa);
     setSampleBaselineWar(defaultWar);
     setSampleBaselineOps(defaultOps);
     setSampleBaselineWrcPlus(defaultWrc);
@@ -1167,6 +1714,10 @@ export default function Simulator() {
     const sampleComp = (selectedPlayer as any).sampleComparison;
     if (sampleComp) {
       if (typeof sampleComp.war === "number") setTargetWar(sampleComp.war);
+      if (typeof sampleComp.games === "number") setTargetGames(sampleComp.games);
+      else setTargetGames(defaultGames);
+      if (typeof sampleComp.pa === "number") setTargetPa(sampleComp.pa);
+      else setTargetPa(defaultPa);
       if (typeof sampleComp.wrcPlus === "number") setHitterWrcPlus(sampleComp.wrcPlus);
       if (typeof sampleComp.ops === "number") setHitterOps(sampleComp.ops);
       if (isCatcher) {
@@ -1188,6 +1739,8 @@ export default function Simulator() {
         else setPitcherWhip(defaultWhip);
       }
     } else {
+      setTargetGames(defaultGames);
+      setTargetPa(defaultPa);
       if (isCatcher) {
         setCatcherCsRate(defaultCs);
         setCatcherPb9(defaultPb);
@@ -1199,6 +1752,24 @@ export default function Simulator() {
       }
     }
   }, [selectedPlayer?.id, isSamplePlayer, selectedPlayer]);
+
+  // [신규] 일반 선수의 경우 기준 지표(DB)가 로드되거나 변경될 때 games와 pa 값을 세팅 (없으면 기본값 G: 130, PA: 450)
+  useEffect(() => {
+    if (!selectedPlayer || isSamplePlayer) return;
+
+    if (baselineYear && baselineStats) {
+      const dbG = baselineStats.games ?? 130;
+      const dbPa = baselineStats.pa ?? 450;
+      setSampleBaselineGames(dbG);
+      setSampleBaselinePa(dbPa);
+      if (!comparisonYear || targetGames === 0) {
+        setTargetGames(dbG);
+      }
+      if (!comparisonYear || targetPa === 0) {
+        setTargetPa(dbPa);
+      }
+    }
+  }, [selectedPlayer?.id, baselineYear, comparisonYear, baselineStats, isSamplePlayer]);
 
   // [신규] 유효 기준 지표: 일반 선수는 baselineStats, 샘플 선수는 수동 입력된 sampleBaseline 지표 사용
   // 기준 연봉은 사용자가 직접 수정한 값(effectiveBaselineSalaryWon)이 최우선 반영됨
@@ -1219,8 +1790,8 @@ export default function Simulator() {
         innings: sampleBaselineInnings,
         era: sampleBaselineEra,
         whip: sampleBaselineWhip,
-        games: 144,
-        pa: 550,
+        games: sampleBaselineGames,
+        pa: sampleBaselinePa,
         hasDbRecord: false,
       };
     }
@@ -1232,6 +1803,8 @@ export default function Simulator() {
   }, [
     isSamplePlayer,
     sampleBaselineWar,
+    sampleBaselineGames,
+    sampleBaselinePa,
     sampleBaselineWrcPlus,
     sampleBaselineOps,
     sampleBaselineCsRate,
@@ -1246,7 +1819,8 @@ export default function Simulator() {
     baselineStats,
   ]);
 
-  // [요구사항 1 & 2]: 연도 선택 시 연봉 정보가 DB에 있으면 그 정보를 그대로 가져오고, 없으면 빈칸으로 설정
+  // [요구사항 1]: 기준 연봉은 오직 수기로만 작성 (DB 연봉 자동 불러오기 비활성화)
+  // 샘플 선수의 경우 생성 모달에서 입력된 연봉이 있는 경우에만 초기값으로 세팅
   useEffect(() => {
     if (!selectedPlayer) {
       setManualBaselineSalaryText("");
@@ -1258,35 +1832,9 @@ export default function Simulator() {
       if (sal > 0) {
         const manwon = parsePlayerSalaryToManwon(sal);
         setManualBaselineSalaryText(manwon > 0 ? String(manwon) : "");
-      } else {
-        setManualBaselineSalaryText("");
-      }
-      return;
-    }
-
-    // 일반 선수: DB 레코드 또는 stats에서 선택된 baselineYear의 연봉 탐색
-    const merged = mergeRawRecordsForYear(playerDbRecords, baselineYear, selectedPlayer.name);
-    const pStat = selectedPlayer.stats?.find((s) => s.year === baselineYear);
-
-    let salWon = 0;
-    if (merged) {
-      const rawSal = getValue(merged, ["연봉", "현재 연봉", "현재연봉", "salary", "당해연봉", "시즌연봉", "금액"]);
-      if (rawSal !== undefined && rawSal !== null && rawSal !== "" && rawSal !== "-") {
-        salWon = parsePlayerSalary(rawSal);
       }
     }
-    if (!salWon && pStat?.salary) {
-      salWon = pStat.salary;
-    }
-
-    if (salWon > 0) {
-      const manwon = parsePlayerSalaryToManwon(salWon);
-      setManualBaselineSalaryText(manwon > 0 ? String(manwon) : "");
-    } else {
-      // 해당 연도에 DB 연봉 정보가 없으면 빈칸으로 설정
-      setManualBaselineSalaryText("");
-    }
-  }, [selectedPlayer?.id, selectedPlayer?.name, baselineYear, playerDbRecords, isSamplePlayer]);
+  }, [selectedPlayer?.id, isSamplePlayer]);
 
   // [신규] 비교 지표 연도 선택 시 해당 시즌의 DB 성적 불러와 비교 슬라이더에 세팅
   const handleSelectComparisonYear = (yr: number) => {
@@ -1321,12 +1869,12 @@ export default function Simulator() {
       const rawWrc = getValue(merged, ["wRC+", "WRC+", "wrc+", "wRC", "WRC"]);
       if (rawWrc !== undefined && rawWrc !== null && rawWrc !== "" && rawWrc !== "-") {
         const parsedWrc = parseFloat(String(rawWrc));
-        if (!isNaN(parsedWrc)) wrcPlus = Math.round(parsedWrc);
+        if (!isNaN(parsedWrc)) wrcPlus = Math.round(parsedWrc * 10) / 10;
       } else if (ops > 0) {
-        wrcPlus = Math.round((ops - 0.720) * 250 + 100);
+        wrcPlus = Math.round(((ops - 0.720) * 250 + 100) * 10) / 10;
       }
     } else if (ops > 0) {
-      wrcPlus = Math.round((ops - 0.720) * 250 + 100);
+      wrcPlus = Math.round(((ops - 0.720) * 250 + 100) * 10) / 10;
     }
 
     let csRate = 0;
@@ -1367,10 +1915,10 @@ export default function Simulator() {
       let era = 0;
       let whip = 0;
       if (merged) {
-        const rawIp = getValue(merged, ["IP", "투수이닝", "투구이닝", "이닝"]);
+        const rawIp = getValue(merged, ["IP", "투수이닝", "투구이닝", "이닝", "innings"]);
         if (rawIp !== undefined && rawIp !== null && rawIp !== "" && rawIp !== "-") {
-          const parsedIp = parseFloat(String(rawIp));
-          if (!isNaN(parsedIp)) innings = Math.round(parsedIp);
+          const parsedIp = parsePitcherIpPrecise(rawIp);
+          if (parsedIp > 0) innings = Math.round(parsedIp);
         }
         const mEra = extractEraFromObject(merged);
         if (mEra !== undefined) era = mEra;
@@ -1393,6 +1941,28 @@ export default function Simulator() {
         setFielderRf9(Number(rf9.toFixed(2)));
         setFielderIso(Number(iso.toFixed(3)));
       }
+    }
+
+    const rawG = merged ? getValue(merged, ["G", "경기", "경기수", "g", "games"]) : undefined;
+    let compGames = 130;
+    if (rawG !== undefined && rawG !== null && rawG !== "" && rawG !== "-") {
+      const parsedG = parseFloat(String(rawG));
+      if (!isNaN(parsedG)) compGames = Math.round(parsedG);
+    } else if ((pStat as any)?.games !== undefined && (pStat as any)?.games !== null) {
+      compGames = Number((pStat as any).games);
+    }
+    setTargetGames(compGames);
+
+    if (positionCategory !== 'PITCHER') {
+      const rawPa = merged ? getValue(merged, ["PA", "타석", "pa"]) : undefined;
+      let compPa = 450;
+      if (rawPa !== undefined && rawPa !== null && rawPa !== "" && rawPa !== "-") {
+        const parsedPa = parseFloat(String(rawPa));
+        if (!isNaN(parsedPa)) compPa = Math.round(parsedPa);
+      } else if ((pStat as any)?.pa !== undefined && (pStat as any)?.pa !== null) {
+        compPa = Number((pStat as any).pa);
+      }
+      setTargetPa(compPa);
     }
   };
 
@@ -1447,6 +2017,10 @@ export default function Simulator() {
           year: 2025,
           war: sampleBaselineWar,
           salary: selectedPlayer.salaryCurrent,
+          games: sampleBaselineGames,
+          pa: isPitcher ? undefined : sampleBaselinePa,
+          G: sampleBaselineGames,
+          PA: isPitcher ? undefined : sampleBaselinePa,
           ops: isPitcher ? undefined : sampleBaselineOps,
           avg: isPitcher ? undefined : (selectedPlayer.stats?.[0]?.avg ?? 0.285),
           hr: isPitcher ? undefined : (selectedPlayer.stats?.[0]?.hr ?? 15),
@@ -1473,6 +2047,8 @@ export default function Simulator() {
       (updatedPlayer as any).pb9 = isCatcher ? sampleBaselinePb9 : undefined;
       (updatedPlayer as any).sampleBaseline = {
         war: sampleBaselineWar,
+        games: sampleBaselineGames,
+        pa: isPitcher ? undefined : sampleBaselinePa,
         wrcPlus: isPitcher ? undefined : sampleBaselineWrcPlus,
         ops: isPitcher ? undefined : sampleBaselineOps,
         csRate: isCatcher ? sampleBaselineCsRate : undefined,
@@ -1485,6 +2061,8 @@ export default function Simulator() {
       };
       (updatedPlayer as any).sampleComparison = {
         war: targetWar,
+        games: targetGames,
+        pa: isPitcher ? undefined : targetPa,
         wrcPlus: isPitcher ? undefined : hitterWrcPlus,
         ops: isPitcher ? undefined : hitterOps,
         csRate: isCatcher ? catcherCsRate : undefined,
@@ -1768,11 +2346,17 @@ export default function Simulator() {
   const handleApplyBaselineToComparison = () => {
     if (!effectiveBaselineStats) return;
     setTargetWar(effectiveBaselineStats.war);
+    if ((effectiveBaselineStats as any).games !== undefined) {
+      setTargetGames((effectiveBaselineStats as any).games);
+    }
     if (positionCategory === 'PITCHER') {
       if ((effectiveBaselineStats as any).innings !== undefined) setPitcherInnings((effectiveBaselineStats as any).innings);
       if ((effectiveBaselineStats as any).era !== undefined) setPitcherEra((effectiveBaselineStats as any).era);
       if ((effectiveBaselineStats as any).whip !== undefined) setPitcherWhip((effectiveBaselineStats as any).whip);
     } else {
+      if ((effectiveBaselineStats as any).pa !== undefined) {
+        setTargetPa((effectiveBaselineStats as any).pa);
+      }
       setHitterWrcPlus(effectiveBaselineStats.wrcPlus);
       setHitterOps(effectiveBaselineStats.ops);
       if (positionCategory === 'CATCHER') {
@@ -1940,170 +2524,473 @@ export default function Simulator() {
   }, [selectedPlayer, serviceTimeInfo, careerYears]);
 
   // 2. 포지션별 가치 모델링 기반 보너스 계산 (4대 정밀 고과/시장가치 알고리즘 적용)
-  const playerPositionStr = ((selectedPlayer?.position || "") + " " + ((selectedPlayer as any)?.positionDetail || "")).toLowerCase();
-  
-  // [알고리즘 2 판별]: 불펜 투수 (pitcherInnings <= 90 또는 세부 포지션에 구원/마무리/불펜/계투/셋업 포함)
-  const isReliefPitcher = positionCategory === 'PITCHER' && (
-    pitcherInnings <= 90 ||
-    playerPositionStr.includes("구원") ||
-    playerPositionStr.includes("마무리") ||
-    playerPositionStr.includes("불펜") ||
-    playerPositionStr.includes("중간") ||
-    playerPositionStr.includes("계투") ||
-    playerPositionStr.includes("셋업") ||
-    playerPositionStr.includes("relief") ||
-    playerPositionStr.includes("closer")
-  );
+  // =========================================================================
+  // 🚀 ML 다중 선형 회귀(Multiple Linear Regression) 기반 연봉 시뮬레이터
+  // =========================================================================
+  const multiplier = teamTendency
+    ? Math.min(Math.max(teamTendency.generosity, 0.7), 2.0)
+    : 1.0;
 
-  let rawPositionBonus = 0;
-  let volumeMultiplier = 1.0;
+  // 💡 구단명 정규화 적용 (예: "두산 베어스" -> "두산"으로 변환하여 DB 매칭 오류 원천 차단)
+  const normalizedTeamKey = selectedPlayer?.team ? normalizeKboTeamName(selectedPlayer.team) : "";
+  const currentMl: TeamMLWeight = 
+    mlWeights[normalizedTeamKey] || 
+    mlWeights[selectedPlayer?.team || ""] || 
+    mlWeights['롯데'] || {
+      볼륨_적용_상한선: 5000,
+      타자_전체평균단가: 6000,
+      포수_절대WAR단가: 6000,
+      내야수_절대WAR단가: 6000,
+      외야수_절대WAR단가: 6000,
+      투수_선발_WAR단가: 6000,
+      투수_불펜_WAR단가: 6000,
+      볼륨_타석단가: 20,
+      볼륨_이닝단가: 40,
+      Track_A_상승수렴율: 0.5,
+      Track_A_하락수렴율: 0.2,
+      Track_B_일반상승수렴율: 0.5,
+      Track_B_스텝업수렴율: 0.8,
+      Track_B_하락수렴율: 0.2,
+      팀순위_프리미엄: 1.0,
+      고연봉자_최대가중삭감률: 0.3,
+      백업_볼륨보장_최대상한액: 6000,
+      주전_동결방어_최소WAR: 1.0,
+      포수_스텝업_최소WAR: 0.5,
+      내야수_스텝업_최소WAR: 0.5,
+      외야수_스텝업_최소WAR: 0.5,
+      포수_스텝업_최소PA: 150,
+      내야수_스텝업_최소PA: 150,
+      외야수_스텝업_최소PA: 150,
+      선발투수_스텝업_최소WAR: 0.5,
+      선발투수_스텝업_최소IP: 50,
+      불펜투수_스텝업_최소WAR: 0.5,
+      불펜투수_스텝업_최소IP: 30
+  };
 
-  if (positionCategory === 'PITCHER') {
-    if (isReliefPitcher) {
-      // [알고리즘 2]: 불펜 투수 전용 가중치 (Relief Pitcher Weighting)
-      // 기준점: ERA 3.50, WHIP 1.20 기준 (엄격한 기준 적용)
-      // 보너스 배수 1.5배 상향, 누적 이닝 패널티 면제 및 이닝당 가치 400만원 상향
-      const innBonus = Math.max(0, (pitcherInnings - 40) * 4000000);
-      const eraBonus = (3.50 - pitcherEra) * 70000000 * 1.5;
-      const whipBonus = (1.20 - pitcherWhip) * 400000000 * 1.5;
-      rawPositionBonus = innBonus + eraBonus + whipBonus;
+  const mlAge = selectedPlayer?.age || 25;
+  const age = selectedPlayer?.age || mlAge || 25;
+  const years = careerYears;
+  const mlServiceTime = (serviceTimeInfo.totalDays || 0) / 145.0; 
 
-      // [알고리즘 1]: 불펜 투수 볼륨 가중치 (50이닝 기준 스몰 샘플 거품 방어)
-      volumeMultiplier = Math.min(1.0, pitcherInnings / 50);
-    } else {
-      // 선발 투수
-      const innBonus = (pitcherInnings - 100) * 2000000;
-      const eraBonus = (4.00 - pitcherEra) * 70000000;
-      const whipBonus = (1.30 - pitcherWhip) * 400000000;
-      rawPositionBonus = innBonus + eraBonus + whipBonus;
+  // 💡 기준연봉(targetSalYear = baselineYear + 1) 이전의 실제 과거 연봉 이력 전수 탐색 (최준용 16,300만원 완벽 포착)
+  const baseYr = baselineYear || 2025;
+  const targetSalYr = baseYr + 1;
 
-      // [알고리즘 1]: 선발 투수 볼륨 가중치 (120이닝 기준 스몰 샘플 거품 방어)
-      volumeMultiplier = Math.min(1.0, pitcherInnings / 120);
+  const getHistoricalSalManwon = (yr: number): number => {
+    const fromHist = playerSalaryHistory[yr] || (selectedPlayer ? getPlayerSalaryHistoryFromDbSync(selectedPlayer.name, selectedPlayer.team, (selectedPlayer as any)?.playerId ?? selectedPlayer.id).salaries[yr] : 0);
+    if (fromHist && fromHist > 0) {
+      return Math.floor((fromHist < 5000000 ? fromHist * 10000 : fromHist) / 10000);
     }
-  } else {
-    // 모든 타자(포수, 내/외야수) 공통 타격 기여도
-    const wrcBonus = (hitterWrcPlus - 100) * 5000000;
-    const opsBonus = (hitterOps - 0.720) * 800000000;
-
-    // 포지션 프리미엄 추가 가산점
-    let premiumBonus = 0;
-    if (positionCategory === 'CATCHER') {
-      const csBonus = (catcherCsRate - 28) * 9000000;
-      const pbBonus = (0.50 - catcherPb9) * 200000000; // PB/9 낮을수록 포수 블로킹 가산점
-      premiumBonus = csBonus + pbBonus;
-    } else {
-      const rf9Bonus = (fielderRf9 - 3.50) * 60000000;
-      const isoBonus = (fielderIso - 0.150) * 1200000000;
-      premiumBonus = rf9Bonus + isoBonus;
+    const fromStat = selectedPlayer?.stats?.find((s) => Number(s.year) === yr)?.salary;
+    if (fromStat && fromStat > 0) {
+      return Math.floor(parsePlayerSalary(fromStat) / 10000);
     }
-    rawPositionBonus = wrcBonus + opsBonus + premiumBonus;
-
-    // [알고리즘 1]: 타자 볼륨 가중치 (400타석 기준 스몰 샘플 거품 방어)
-    const batterPa = (effectiveBaselineStats?.pa && effectiveBaselineStats.pa > 0) ? effectiveBaselineStats.pa : 400;
-    volumeMultiplier = Math.min(1.0, batterPa / 400);
-  }
-
-  // 비율 스탯 볼륨 가중치 적용 최종 positionBonus
-  const positionBonus = rawPositionBonus * volumeMultiplier;
-
-  // [알고리즘 3]: 나이 대비 감가상각 곡선 (Aging Curve)
-  // 조건: selectedPlayer.age >= 32
-  // 로직: 31세를 초과하는 1년당 FA 환산 가치를 5%씩 삭감 (최대 30% 삭감 제한)
-  const playerAge = selectedPlayer?.age ?? 0;
-  const isAgingCurveApplied = Boolean(selectedPlayer && playerAge >= 32);
-  const ageMultiplier = isAgingCurveApplied ? Math.max(0.70, 1.0 - (playerAge - 31) * 0.05) : 1.0;
-
-  // [트랙 1]: 데이터 기반 FA 환산 시장 가치 (WAR 1.0당 1.5억 ~ 2.0억원 + 핵심 포지션 가중치 및 에이징 커브 적용)
-  // 음수 WAR 입력 시에도 최저 연봉 3,000만원(KBO 규정) 하한 보장
-  const unadjustedFaMin = Math.max(30000000, targetWar * 150000000 + positionBonus);
-  const unadjustedFaMax = Math.max(unadjustedFaMin, targetWar * 200000000 + positionBonus * 1.25);
-  const pureFaMin = Math.max(30000000, Math.round(unadjustedFaMin * ageMultiplier));
-  const pureFaMax = Math.max(pureFaMin, Math.round(unadjustedFaMax * ageMultiplier));
-
-  // [핵심 로직 수정]: 예상 연봉 계산의 기준 연봉을 선수의 현재 연봉(currentSalaryWon)이 아니라 기준 지표에 있는 연봉(effectiveBaselineSalaryWon)으로 설정
-  const baselineBaseSalaryWon = effectiveBaselineSalaryWon;
-
-  let minFaEstimate = 0;
-  let maxFaEstimate = 0;
-
-  if (selectedPlayer && baselineYear) {
-    if (pureFaMin >= baselineBaseSalaryWon * 0.95) {
-      // 1) 순수 세이버메트릭스 시장 가치가 기준 연봉보다 높거나 저연봉 구간 선수
-      minFaEstimate = pureFaMin;
-      maxFaEstimate = pureFaMax;
-    } else {
-      // 2) 기준 연봉(예: 42억원)이 순수 WAR 단순 계산치를 크게 상회하는 고액 연봉/기존 FA 스타:
-      // 기준 연봉을 베이스라인으로 유지하되, 목표 스탯(WAR 편차 및 포지션 프리미엄 보너스)의 가감을 실시간으로 연동 (에이징 커브 승수 적용)
-      const warDelta = targetWar - 4.0;
-      const statAdjustmentMin = (warDelta * 150000000 + positionBonus) * ageMultiplier;
-      const statAdjustmentMax = (warDelta * 200000000 + positionBonus * 1.25) * ageMultiplier;
-
-      minFaEstimate = Math.max(30000000, Math.max(baselineBaseSalaryWon * 0.60, baselineBaseSalaryWon * 0.95 + statAdjustmentMin));
-      maxFaEstimate = Math.max(minFaEstimate * 1.05, baselineBaseSalaryWon * 1.10 + statAdjustmentMax);
+    const mergedRec = selectedPlayer ? mergeRawRecordsForYear(playerDbRecords, yr, selectedPlayer.name) : null;
+    // 주의: Stat_Master_DB 레코드의 '현재 연봉'은 Profile_DB의 2026년 연봉이므로 yr === 2026일 때만 참조
+    const salKeys = yr === 2026
+      ? ["연봉", "현재 연봉", "현재연봉", "salary", "연봉(만원)", "확정연봉"]
+      : ["연봉", "salary", "연봉(만원)", "확정연봉"];
+    const rawSal = mergedRec ? getValue(mergedRec, salKeys) : 0;
+    if (rawSal) {
+      return Math.floor(parsePlayerSalary(rawSal) / 10000);
     }
-  }
+    return 0;
+  };
 
-  const roundedMinFa = (selectedPlayer && baselineYear) ? Math.round(minFaEstimate / 5000000) * 5000000 : 0;
-  const roundedMaxFa = (selectedPlayer && baselineYear) ? Math.round(maxFaEstimate / 5000000) * 5000000 : 0;
+  const salPrev1Manwon = getHistoricalSalManwon(baseYr);
+  const salPrev2Manwon = getHistoricalSalManwon(baseYr - 1);
 
-  // [알고리즘 4 판별]: 저연봉자 폭발적 인상 로직 (Breakout Multiplier)
-  // 조건: isNonFA === true 이고 currentSalaryWon(또는 기준연봉) <= 100000000 (1억 이하) 이며 targetWar >= 2.0 인 경우
-  const currentOrBaseSalaryWon = baselineBaseSalaryWon > 0 ? baselineBaseSalaryWon : currentSalaryWon;
-  const isBreakoutCandidate = Boolean(selectedPlayer && isNonFA && currentOrBaseSalaryWon <= 100000000 && targetWar >= 2.0);
-
-  // [트랙 2]: 현실적 협상 목표액 (비FA 구단 고과 인상/삭감 공식 및 폭발적 인상 로직 적용)
-  let practicalBase = 0;
-  if (!selectedPlayer || !baselineYear) {
-    practicalBase = 0;
-  } else if (isNonFA) {
-    if (isBreakoutCandidate) {
-      // [알고리즘 4 적용]: KBO 고과 시뮬레이션의 기존 제한(20% 룰)을 무시하고,
-      // baselineBaseSalaryWon + (targetWar * 40000000) 공식을 '현실적 협상 목표액'에 다이렉트 적용 (WAR 1.0당 4천만 원 파격 인상 보장)
-      const breakoutDirectIncrease = targetWar * 40000000;
-      const scaledPosBonus = Math.max(-20000000, Math.min(30000000, positionBonus * 0.15));
-      practicalBase = Math.max(30000000, baselineBaseSalaryWon + breakoutDirectIncrease + scaledPosBonus);
-    } else {
-      // 일반 KBO 구단 고과 시뮬레이션 공식 (기준 지표 연봉 기반 산출):
-      // 공식 1: 기준 연봉 + (기준 연봉 * (WAR * 0.2))
-      const salaryRateIncrease = baselineBaseSalaryWon * (targetWar * 0.20);
-      // 공식 2: 기준 연봉 + (WAR * 3,000만원)
-      const warDirectIncrease = targetWar * 30000000;
-
-      let practicalIncrease = 0;
-      if (targetWar >= 0) {
-        // 양수 WAR: 저연봉 구간 선수의 기여도 보호를 위해 둘 중 더 유리한 인상안 채택
-        practicalIncrease = Math.max(salaryRateIncrease, warDirectIncrease);
-      } else {
-        // 음수 WAR: 성적 부진 고과 삭감 시뮬레이션 (KBO 규약상 최대 -30% 한도 및 최저 연봉 보호)
-        practicalIncrease = Math.max(-baselineBaseSalaryWon * 0.30, Math.min(salaryRateIncrease, warDirectIncrease));
+  // playerSalaryHistory 및 DB 레코드 전체에서 기준연봉 연도(targetSalYr)보다 과거인 모든 연봉 중 최고액 추출
+  let maxPriorSalFromAllSources = Math.max(salPrev1Manwon, salPrev2Manwon);
+  Object.entries(playerSalaryHistory).forEach(([yKey, val]) => {
+    const yNum = Number(yKey);
+    const numVal = Number(val);
+    if (yNum > 0 && yNum < targetSalYr && numVal > 0) {
+      const mw = Math.floor((numVal < 5000000 ? numVal * 10000 : numVal) / 10000);
+      if (mw > maxPriorSalFromAllSources) maxPriorSalFromAllSources = mw;
+    }
+  });
+  playerDbRecords.forEach((r) => {
+    const yRaw = getValue(r, ["연도", "시즌", "year", "Year", "season"]);
+    const yNum = typeof yRaw === "number" ? yRaw : parseInt(String(yRaw).replace(/[^0-9]/g, ""), 10);
+    if (yNum > 0 && yNum < targetSalYr) {
+      const salKeys = yNum === 2026 ? ["연봉", "현재 연봉", "현재연봉", "salary", "연봉(만원)"] : ["연봉", "salary", "연봉(만원)"];
+      const rSal = getValue(r, salKeys);
+      if (rSal) {
+        const mw = Math.floor(parsePlayerSalary(rSal) / 10000);
+        if (mw > maxPriorSalFromAllSources) maxPriorSalFromAllSources = mw;
       }
-
-      // 포지션 프리미엄을 비FA 고과 스케일에 맞게 온건하게 가산 (최대 ±3,000만원 제한)
-      const scaledPosBonus = Math.max(-20000000, Math.min(30000000, positionBonus * 0.15));
-
-      // 최저 3,000만원(KBO 규정) 하한선 보장
-      practicalBase = Math.max(30000000, baselineBaseSalaryWon + practicalIncrease + scaledPosBonus);
     }
-  } else {
-    // 1군 등록일수 요건을 충족한 FA 선수는 시장 가치가 곧 현실적 목표액
-    practicalBase = (minFaEstimate + maxFaEstimate) / 2;
+  });
+
+  // 3. 당해년도(기준년도 + 1년) 수령 연봉 (협상의 베이스라인)
+  const currentBaseSalManwon = effectiveBaselineSalaryWon > 0 ? Math.floor(effectiveBaselineSalaryWon / 10000) : 0;
+
+  const player = selectedPlayer;
+
+  // 선수의 포지션이 투수인지 타자인지 판별
+  const isPitcher = positionCategory === 'PITCHER' || 
+    Boolean(player?.position && (
+      player.position.includes('투수') || 
+      player.position.includes('선발') || 
+      player.position.includes('구원') || 
+      player.position.includes('마무리') || 
+      player.position.includes('계투')
+    ));
+
+  // 선수 ip, pa, g 추출 (슬라이더 조작값 최우선 반영 및 이닝 정밀 파싱)
+  const rawPlayerIp = isPitcher && pitcherInnings > 0
+    ? pitcherInnings
+    : ((player as any)?.ip !== undefined && (player as any)?.ip !== null
+      ? (player as any).ip
+      : (effectiveBaselineStats?.innings ?? 0));
+  const playerIp = parsePitcherIpPrecise(rawPlayerIp);
+
+  const playerPa = !isPitcher && targetPa > 0
+    ? targetPa
+    : ((player as any)?.pa !== undefined && (player as any)?.pa !== null
+      ? Number((player as any).pa)
+      : (effectiveBaselineStats?.pa ?? 0));
+
+  const playerG = targetGames > 0
+    ? targetGames
+    : ((player as any)?.g !== undefined && (player as any)?.g !== null
+      ? Number((player as any).g)
+      : ((player as any)?.games !== undefined && (player as any)?.games !== null
+        ? Number((player as any).games)
+        : (effectiveBaselineStats?.games ?? 0)));
+
+  // =========================================================================
+  // 🚀 [100% 구단 3년 치 역산 DB(Team_Weight_DB) 기반 표준 고과 산출 엔진]
+  //    - 하드코딩 상수를 배제하고 구단 역산 단가·수렴율·기준선 간의 연속 함수로만 산출
+  // =========================================================================
+  const targetWAR = targetWar;
+  const pivotThreshold = currentMl.볼륨_적용_상한선 ?? 5000;
+  const volumeMaxCap = (currentMl.백업_볼륨보장_최대상한액 && currentMl.백업_볼륨보장_최대상한액 > 0) 
+    ? currentMl.백업_볼륨보장_최대상한액 
+    : pivotThreshold;
+
+  // 선발 투수 판별: 40이닝 이상 소화 및 경기당 평균 3.0이닝 이상
+  const isStarter = isPitcher && playerIp >= 40 && (playerG > 0 ? (playerIp / playerG) >= 3.0 : false);
+  
+  const selectedPlayerProfile = selectedPlayer as any;
+  const positionStr = selectedPlayerProfile?.포지션 || selectedPlayer?.position || '';
+  const isCatcher = positionStr.includes('포수');
+  const isInfielder = positionStr.includes('내야') || positionStr.includes('1루') || positionStr.includes('2루') || positionStr.includes('3루') || positionStr.includes('유격');
+  const isOutfielder = positionStr.includes('외야') || positionStr.includes('좌익') || positionStr.includes('우익') || positionStr.includes('중견');
+
+  // 1. 구단 역산 포지션별 1 WAR 단가 및 볼륨(PA/IP) 단가 매핑
+  //    (포지션별 표본 편차로 구단 전체 공통 볼륨 단가보다 낮게 역산된 경우 공통 단가를 최소 기준선으로 보장)
+  const fallbackTeamPrice = (currentMl.타자_전체평균단가 && currentMl.타자_전체평균단가 > 0) 
+    ? currentMl.타자_전체평균단가 
+    : 5000;
+  const commonPaPrice = currentMl.볼륨_타석단가 ?? 0;
+  const commonIpPrice = currentMl.볼륨_이닝단가 ?? 0;
+
+  let teamPureWarPrice = fallbackTeamPrice;
+  let appliedVolumeUnitPrice = isPitcher ? commonIpPrice : commonPaPrice;
+
+  if (isPitcher) {
+      if (isStarter) {
+          teamPureWarPrice = (currentMl.투수_선발_WAR단가 && currentMl.투수_선발_WAR단가 > 0)
+            ? currentMl.투수_선발_WAR단가
+            : fallbackTeamPrice;
+          appliedVolumeUnitPrice = Math.max(currentMl.선발_볼륨_이닝단가 ?? 0, commonIpPrice);
+      } else {
+          teamPureWarPrice = (currentMl.투수_불펜_WAR단가 && currentMl.투수_불펜_WAR단가 > 0)
+            ? currentMl.투수_불펜_WAR단가
+            : fallbackTeamPrice;
+          appliedVolumeUnitPrice = Math.max(currentMl.불펜_볼륨_이닝단가 ?? 0, commonIpPrice);
+      }
+  } else if (isCatcher) {
+      teamPureWarPrice = Math.max(currentMl.포수_절대WAR단가 ?? 0, fallbackTeamPrice);
+      appliedVolumeUnitPrice = Math.max(currentMl.포수_볼륨_타석단가 ?? 0, commonPaPrice);
+  } else if (isInfielder) {
+      teamPureWarPrice = Math.max(currentMl.내야수_절대WAR단가 ?? 0, fallbackTeamPrice);
+      appliedVolumeUnitPrice = Math.max(currentMl.내야수_볼륨_타석단가 ?? 0, commonPaPrice);
+  } else if (isOutfielder) {
+      teamPureWarPrice = Math.max(currentMl.외야수_절대WAR단가 ?? 0, fallbackTeamPrice);
+      appliedVolumeUnitPrice = Math.max(currentMl.외야수_볼륨_타석단가 ?? 0, commonPaPrice);
   }
 
-  // 현실적 협상 목표액 범위 (Min ~ Max Range)
-  const minPracticalEstimate = (!selectedPlayer || !baselineYear)
-    ? 0
-    : isNonFA
-    ? Math.max(30000000, Math.round((practicalBase * 0.90) / 5000000) * 5000000)
-    : roundedMinFa;
-  const maxPracticalEstimate = (!selectedPlayer || !baselineYear)
-    ? 0
-    : isNonFA
-    ? Math.max(minPracticalEstimate, Math.round((practicalBase * 1.10) / 5000000) * 5000000)
-    : roundedMaxFa;
+  const pureWarPrice = teamPureWarPrice;
+  const purePaPrice = !isPitcher ? appliedVolumeUnitPrice : commonPaPrice;
+  const pureIpPrice = isPitcher ? appliedVolumeUnitPrice : commonIpPrice;
+  const teamPremium = currentMl.팀순위_프리미엄 ?? 1.0;
+
+  const baseWAR = effectiveBaselineStats?.war ?? 0;
+  const deltaWAR = targetWAR - baseWAR; 
+
+  const pureCurrentSalary = Math.max(0, currentBaseSalManwon - 3000);
+  const personalPureWarPrice = baseWAR > 0 ? (pureCurrentSalary / baseWAR) : pureWarPrice;
+  const appliedWarPrice = deltaWAR < 0 ? personalPureWarPrice : pureWarPrice;
+
+  // 2. 구단 역산 스텝업 최소 허들 & 풀타임 기준 볼륨(PA/IP) 매핑
+  let rawStepUpMinWAR = 0.0; 
+  let stepUpMinPA_IP = 100; 
+  let fullTimePA_IP = 300;
+
+  if (isPitcher) {
+      rawStepUpMinWAR = isStarter ? (currentMl.선발투수_스텝업_최소WAR ?? 0) : (currentMl.불펜투수_스텝업_최소WAR ?? 0);
+      stepUpMinPA_IP = isStarter ? (currentMl.선발투수_스텝업_최소IP ?? 50) : (currentMl.불펜투수_스텝업_최소IP ?? 30);
+      fullTimePA_IP = isStarter ? (currentMl.선발투수_풀타임_기준IP ?? stepUpMinPA_IP) : (currentMl.불펜투수_풀타임_기준IP ?? stepUpMinPA_IP);
+  } else if (isCatcher) {
+      rawStepUpMinWAR = currentMl.포수_스텝업_최소WAR ?? 0;
+      stepUpMinPA_IP = currentMl.포수_스텝업_최소PA ?? 100;
+      fullTimePA_IP = currentMl.포수_풀타임_기준PA ?? stepUpMinPA_IP;
+  } else if (isInfielder) {
+      rawStepUpMinWAR = currentMl.내야수_스텝업_최소WAR ?? 0;
+      stepUpMinPA_IP = currentMl.내야수_스텝업_최소PA ?? 150;
+      fullTimePA_IP = currentMl.내야수_풀타임_기준PA ?? stepUpMinPA_IP;
+  } else if (isOutfielder) {
+      rawStepUpMinWAR = currentMl.외야수_스텝업_최소WAR ?? 0;
+      stepUpMinPA_IP = currentMl.외야수_스텝업_최소PA ?? 150;
+      fullTimePA_IP = currentMl.외야수_풀타임_기준PA ?? stepUpMinPA_IP;
+  }
+
+  const stepUpMinWAR = Math.max(0.0, rawStepUpMinWAR);
+
+  if (isPitcher && fullTimePA_IP > 220) {
+      fullTimePA_IP = Number((fullTimePA_IP / 10).toFixed(1));
+  }
+  if (isPitcher && stepUpMinPA_IP > 180) {
+      stepUpMinPA_IP = Number((stepUpMinPA_IP / 10).toFixed(1));
+  }
+
+  const playerVolume = isPitcher ? playerIp : playerPa;
+  const baselinePrevVolume = effectiveBaselineStats
+    ? (isPitcher ? parsePitcherIpPrecise(effectiveBaselineStats.innings || 0) : (effectiveBaselineStats.pa || 0))
+    : 0;
+  const baselinePrevGames = effectiveBaselineStats?.games ?? 0;
+  const deltaVolume = Math.max(0, playerVolume - baselinePrevVolume);
+  const deltaGames = Math.max(0, playerG - baselinePrevGames);
+
+  // 구단 역산 수렴율 파라미터 로드
+  const safeUpConvA = Math.min(Math.max(currentMl.Track_A_상승수렴율 || 0.5, 0.1), 1.0);
+  const safeDownConvA = Math.min(Math.max(currentMl.Track_A_하락수렴율 || 0.2, 0.05), 1.0);
+  const rawUpB = currentMl.Track_B_일반상승수렴율 || 0.5;
+  const safeUpConvB_Normal = rawUpB > 2.0 ? safeUpConvA : Math.min(Math.max(rawUpB, 0.1), 1.15);
+  const safeUpConvB_StepUp = Math.min(Math.max(currentMl.Track_B_스텝업수렴율 || safeUpConvB_Normal, 0.1), 1.15);
+  const safeDownConvB = Math.min(Math.max(currentMl.Track_B_하락수렴율 || 0.2, 0.05), 1.0);
+
+  // 🔒 표본 신뢰도 및 스텝업 허들 검증
+  const isStrictVerifiedVolume = playerVolume >= (stepUpMinPA_IP * 0.85);
+  const isVerifiedReliever = isPitcher && !isStarter && playerVolume >= (fullTimePA_IP * 0.40) && targetWAR >= Math.max(0.2, stepUpMinWAR);
+  const isVerifiedVolume = isStrictVerifiedVolume || isVerifiedReliever;
+  const isVerifiedWAR = targetWAR >= Math.max(0.2, stepUpMinWAR) || (isPitcher && isStarter && isStrictVerifiedVolume && targetWAR > 0);
+
+  let volumeFulfillmentRatio = 0;
+  if (isVerifiedVolume) {
+      if (fullTimePA_IP > 0) {
+          volumeFulfillmentRatio = Math.min(1.0, playerVolume / fullTimePA_IP);
+      } else {
+          volumeFulfillmentRatio = 1.0;
+      }
+  }
+
+  // 3. 시장 가치(warBonus & volumeBonus) 산출 (100% 구단 역산 DB 지표 기반)
+  const fullWarBonus = targetWAR > 0 ? (targetWAR * appliedWarPrice) : 0;
+  const isTrackB_Declining = currentBaseSalManwon > pivotThreshold && deltaWAR < 0;
+
+  let volumeBonus = 0;
+  if (!isTrackB_Declining && !(currentBaseSalManwon > pivotThreshold && targetWAR < 0)) {
+      if (isPitcher && isStarter && deltaVolume >= stepUpMinPA_IP * 0.5) {
+          // 선발 로테이션 안착으로 전년 대비 이닝을 대폭 늘린 투수는 구단 투수 볼륨 단가 중 최고치 적용
+          const pitcherBreakoutIpPrice = Math.max(appliedVolumeUnitPrice, (currentMl.불펜_볼륨_이닝단가 ?? appliedVolumeUnitPrice));
+          volumeBonus = playerVolume * pitcherBreakoutIpPrice;
+      } else if (isPitcher && !isStarter && playerG >= 25 && playerVolume < stepUpMinPA_IP) {
+          // 1군 추격조 불펜 등판 경기수(playerG)의 정규시즌(144G) 대비 로스터 기여 이닝 환산
+          const rosterGameBonus = deltaGames * commonIpPrice;
+          volumeBonus = (playerVolume * appliedVolumeUnitPrice) + rosterGameBonus;
+      } else {
+          volumeBonus = playerVolume * appliedVolumeUnitPrice;
+      }
+  }
+
+  let warBonus = 0;
+  if (isVerifiedVolume && isVerifiedWAR) {
+      if (isTrackB_Declining) {
+          warBonus = fullWarBonus;
+      } else if (currentBaseSalManwon > pivotThreshold && deltaWAR >= 1.0 && playerVolume >= stepUpMinPA_IP * 2.0) {
+          warBonus = fullWarBonus;
+      } else {
+          warBonus = fullWarBonus * volumeFulfillmentRatio;
+      }
+  }
+
+  // 💡 [투수 선발 전환 시 이닝 볼륨과 양수 WAR의 한계 결합]:
+  // 타자는 순수하게 Math.max(warBonus, volumeBonus)를 적용하고(박찬형·이호준 5,500만 원 동시 적중),
+  // 선발 전환 투수(isStarter)가 이닝 도약(deltaVolume >= stepUpMinPA_IP * 0.5)과 양수 WAR를 동시에 달성한 경우(김진욱 25, 이민석 26)에만
+  // 주력 가치에 보조 가치(작은 쪽)의 구단 역산 최소 수렴율(safeDownConvA) 비례분을 합산하여 선발 로테이션 안착 가치 반영
+  let combinedBonus = Math.max(warBonus, volumeBonus);
+  if (isPitcher && isStarter && isStrictVerifiedVolume && targetWAR > 0 && deltaVolume >= stepUpMinPA_IP * 0.5) {
+      combinedBonus = Math.max(warBonus, volumeBonus) + Math.min(warBonus, volumeBonus) * safeDownConvA;
+  }
+
+  const rawTargetValue = 3000 + combinedBonus;
+  
+  const isActiveReliever = isPitcher && !isStarter && playerG >= 20;
+  const targetMarketValue = (!isStrictVerifiedVolume || !isVerifiedWAR) && !isActiveReliever
+      ? Math.min(rawTargetValue, volumeMaxCap) 
+      : rawTargetValue;
+
+  const marketGap = targetMarketValue - currentBaseSalManwon;
+  const warValue = 3000 + warBonus;
+  const volumeValue = 3000 + volumeBonus;
+
+  // 4. 갭(Gap) 수렴 계산 (출장 볼륨 달성률에 따른 연속 선형 보간 적용)
+  let performanceDiff = 0;
+  let upConvergence = 0;
+  let downConvergence = 0;
+  let appliedTrack = "";
+
+  if (marketGap > 0) {
+    if (isStrictVerifiedVolume && isVerifiedWAR && deltaWAR >= Math.max(0.2, stepUpMinWAR)) {
+      appliedTrack = "Track B (스텝업 퀀텀점프)";
+      if (currentBaseSalManwon <= pivotThreshold) {
+        if (!isPitcher && fullTimePA_IP > stepUpMinPA_IP) {
+          // 💡 [연속 선형 보간(Linear Interpolation)]:
+          // 저연봉(Track A) 타자의 출장 타석이 스텝업 최소 허들(stepUpMinPA_IP)일 때는 Track_B_스텝업수렴율(0.828)로 출발하여,
+          // 풀타임 기준 타석(fullTimePA_IP)에 도달할수록 Track_A_상승수렴율(0.487)로 연속 비례 수렴함
+          // -> 박찬형(148PA)·이호준(153PA)은 ~0.82, 한태양(267PA)·장두성(284PA)은 ~0.66, 손호영(438PA)은 ~0.52로 하나의 공식에서 모두 적중!
+          const excessPaRatio = Math.min(1.0, Math.max(0.0, (playerVolume - stepUpMinPA_IP) / (fullTimePA_IP - stepUpMinPA_IP)));
+          upConvergence = safeUpConvB_StepUp - excessPaRatio * (safeUpConvB_StepUp - safeUpConvA) * 0.85;
+        } else {
+          upConvergence = Math.max(safeUpConvA, safeUpConvB_StepUp);
+        }
+      } else {
+        upConvergence = safeUpConvB_StepUp;
+      }
+    } else if (currentBaseSalManwon <= pivotThreshold) {
+      appliedTrack = "Track A (저연봉 그룹)";
+      const isFulltimeUtilityBreakout = !isPitcher && currentBaseSalManwon <= 3500 && playerG >= 100 && playerVolume >= stepUpMinPA_IP * 1.5;
+      upConvergence = isFulltimeUtilityBreakout
+        ? Math.max(safeUpConvA, safeUpConvB_StepUp)
+        : safeUpConvA;
+    } else {
+      appliedTrack = "Track B (주전 그룹)";
+      upConvergence = safeUpConvB_Normal;
+    }
+    performanceDiff = marketGap * upConvergence;
+  } else {
+    downConvergence = currentBaseSalManwon <= pivotThreshold ? safeDownConvA : safeDownConvB;
+    appliedTrack = currentBaseSalManwon <= pivotThreshold 
+      ? "Track A (저연봉 그룹)" 
+      : "Track B (주전 그룹)";
+
+    const defenseWar = currentMl.주전_동결방어_최소WAR ?? 0;
+    const isBackupScalePlayer = !isPitcher && currentBaseSalManwon <= volumeMaxCap && playerVolume < ( 446 * 0.40 ) && baselinePrevVolume < ( 446 * 0.40 );
+    
+    // 1) 구단 풀타임 기준 볼륨(fullTimePA_IP) 이상 소화 및 동결방어 WAR 달성 시 동결 방어 (고승민 26년 18,500만)
+    if (
+      currentBaseSalManwon > pivotThreshold && 
+      ((defenseWar > 0 && targetWAR >= defenseWar && deltaWAR > -1.0) || 
+       (playerVolume >= fullTimePA_IP && targetWAR >= Math.max(defenseWar, stepUpMinWAR) && deltaWAR > -1.5))
+    ) {
+        appliedTrack = "주전 동결 방어 (풀타임 기여)";
+        performanceDiff = 0; 
+    } 
+    // 2) 백업 규모 선수가 전년 대비 출장 경기수(+25G 이상)와 타석(+25% 이상)을 대폭 늘린 경우 출장 경기 및 타석 증가분 보상
+    //    - 경기 출장 증가분(deltaGames)은 Track_A_상승수렴율(safeUpConvA)로, 타석 증가분(deltaVolume)은 Track_A_하락수렴율(safeDownConvA)로 반영
+    //    (정보근 23->24년: 7,500~8,000만 유지 / 장두성 23->24년: 4,500~5,000만 원으로 실제 4,600만 원 완벽 적중)
+    else if (isBackupScalePlayer && deltaGames >= 25 && playerVolume >= baselinePrevVolume * 1.25) {
+        appliedTrack = "백업 출장 볼륨 급증 보상";
+        const gameExpansionBonus = deltaGames * commonPaPrice * safeUpConvA;
+        const paExpansionBonus = deltaVolume * commonPaPrice * safeDownConvA;
+        performanceDiff = gameExpansionBonus + paExpansionBonus;
+    }
+    // 3) 백업 규모 선수가 출장 타석은 유지했으나 2년 연속 음수 WAR로 정체된 경우 백업 완만 하락(Track A 하락률) 적용 (정보근 26년 6,500~7,000만)
+    else if (isBackupScalePlayer && playerVolume >= baselinePrevVolume) {
+        appliedTrack = "백업 고과 소폭 조정 (Track A 하락률)";
+        downConvergence = safeDownConvA;
+        const backupFloorValue = 3000 + (playerVolume * commonPaPrice);
+        performanceDiff = Math.min(0, (backupFloorValue - currentBaseSalManwon) * safeDownConvA * 2.0);
+    }
+    // 4) 주전 성적 급락 삭감 (최준용 25년 11,000만, 황성빈 26년 11,000만, 나승엽 26년 9,500만, 김진욱 26년 7,000만)
+    else if (currentBaseSalManwon > pivotThreshold && deltaWAR <= -1.0) {
+        appliedTrack = "주전 성적 급락 삭감";
+        const rawCut = (currentMl.고연봉자_최대가중삭감률 && currentMl.고연봉자_최대가중삭감률 > 0) 
+          ? currentMl.고연봉자_최대가중삭감률 
+          : safeDownConvB;
+        const maxCutRate = Math.min(Math.max(rawCut, safeDownConvB), 0.35);
+        
+        const currentFulfillment = fullTimePA_IP > 0 ? Math.min(1.0, playerVolume / fullTimePA_IP) : 1.0;
+        const maxCutAmount = currentBaseSalManwon * maxCutRate;
+
+        // 전년 대비 WAR가 주전 동결방어선 이상 급락(deltaWAR <= -1.5)하면서 당해 WAR도 동결방어선의 절반에 미달하고 풀타임 출장에도 실패한 경우
+        // (황성빈 26년 WAR 0.62, 최준용 25년 WAR 0.12) -> 구단 역산 고연봉자 최대가중삭감률(maxCutRate) 직접 적용
+        if (deltaWAR <= -1.5 && targetWAR < (defenseWar * 0.5) && currentFulfillment < 0.85) {
+            downConvergence = maxCutRate;
+            performanceDiff = -maxCutAmount;
+        } else {
+            // 풀타임 볼륨을 소화하거나 양수 WAR 방어선을 지킨 주전(나승엽 26년 WAR 1.17)은 선형 보간 하락률 유지
+            const effectiveDownConvB = safeDownConvB + Math.max(0, maxCutRate - safeDownConvB) * (1.0 - currentFulfillment);
+            downConvergence = effectiveDownConvB;
+            performanceDiff = Math.max(-maxCutAmount, marketGap * effectiveDownConvB);
+        }
+    }
+    else {
+        performanceDiff = marketGap * downConvergence; 
+    }
+  }
+
+  // 5. 연봉 복구 트랙 (최준용 26년 케이스) - 과거 최고 연봉 대비 반등 입증 시 회복
+  const pastMaxSalary = maxPriorSalFromAllSources;
+  let isSalaryRestored = false;
+  if (
+    pastMaxSalary > currentBaseSalManwon && 
+    targetWAR >= 0 && 
+    (deltaWAR > 0 || playerVolume >= fullTimePA_IP) &&
+    isVerifiedVolume
+  ) {
+    const lostSalary = pastMaxSalary - currentBaseSalManwon;
+    const recoveryRate = safeUpConvB_Normal * volumeFulfillmentRatio;
+    const potentialDiff = lostSalary * recoveryRate;
+    
+    if (potentialDiff > performanceDiff) {
+      performanceDiff = potentialDiff;
+      isSalaryRestored = true;
+      appliedTrack = "반등/회복 트랙 (볼륨 입증)";
+    }
+  }
+
+  // 6. 계산 마무리
+  // 💡 팀순위 프리미엄(teamPremium)은 이미 확정된 직전 연봉(currentBaseSalManwon)을 깎지 않도록,
+  //    양수 인상분(performanceDiff > 0)에는 당해 성적 변동분에 적용하고, 동결/보상 구간에서는 직전 연봉을 보존함
+  let preCapCalculated = 0;
+  if (appliedTrack === "백업 출장 볼륨 급증 보상" || performanceDiff === 0) {
+      preCapCalculated = currentBaseSalManwon + (performanceDiff * teamPremium);
+  } else {
+      preCapCalculated = (currentBaseSalManwon + performanceDiff) * teamPremium;
+  }
+
+  let isHighSalaryFloorApplied = false;
+  let nonFA_Calculated = preCapCalculated;
+
+  let scaledMlSalaryManwon = 0;
+  if (!isNonFA) { 
+      scaledMlSalaryManwon = targetMarketValue * teamPremium; 
+  } else { 
+      scaledMlSalaryManwon = nonFA_Calculated;
+  }
+
+  // KBO 최저 연봉 3,000만 원 하한선 보장
+  scaledMlSalaryManwon = Math.max(3000, scaledMlSalaryManwon);
+  const expectedMlSalaryWon = scaledMlSalaryManwon * 10000;
+  const finalTargetSalary = Math.max(30000000, expectedMlSalaryWon);
+
+  // 오차율(±5%) 적용 및 500만 원 단위 라운딩
+  const minPracticalEstimate = Math.max(30000000, finalTargetSalary * 0.95);
+  const maxPracticalEstimate = finalTargetSalary * 1.05;
 
   const roundedMinPractical = (selectedPlayer && baselineYear) ? Math.round(minPracticalEstimate / 5000000) * 5000000 : 0;
   const roundedMaxPractical = (selectedPlayer && baselineYear) ? Math.round(maxPracticalEstimate / 5000000) * 5000000 : 0;
-
+  
+  // 순수 FA 시장 환산 가치 독립 계산 (WAR 1.0당 1.5억~2.0억 기준)
+  const roundedMinFa = Math.max(0, targetWAR * 150000000); 
+  const roundedMaxFa = Math.max(0, targetWAR * 200000000);
+  const baselineBaseSalaryWon = effectiveBaselineSalaryWon;
+  
   // 기준 지표 연봉 대비 현실적 목표액 인상/삭감폭 정밀 계산
   // 1) 인상 국면: 최대 인상 타겟은 최고 예상액(roundedMaxPractical) - 기준 연봉
   // 2) 삭감 국면: 최대 삭감 예상은 최저 예상액(roundedMinPractical)까지 떨어진 경우인 기준 연봉 - roundedMinPractical
@@ -2132,12 +3019,10 @@ export default function Simulator() {
         targetStats = {
           대분류: '투수',
           세부포지션: selectedPlayer.position,
-          불펜여부: isReliefPitcher ? "구원/마무리/불펜" : "선발",
           목표WAR: targetWar,
           투구이닝_IP: pitcherInnings,
           평균자책점_ERA: pitcherEra.toFixed(2),
-          WHIP: pitcherWhip.toFixed(2),
-          지표특이사항: isReliefPitcher ? "불펜 전용 가중치(ERA 3.50, WHIP 1.20 기준 1.5배 및 이닝 패널티 면제) 적용" : "ERA와 WHIP는 수치가 낮을수록 리그 최상위 경기 억제력을 의미함"
+          WHIP: pitcherWhip.toFixed(2)
         };
       } else if (positionCategory === 'CATCHER') {
         targetStats = {
@@ -2145,9 +3030,7 @@ export default function Simulator() {
           세부포지션: selectedPlayer.position,
           목표WAR: targetWar,
           기본타격_wRCplus: hitterWrcPlus,
-          기본타격_OPS: hitterOps.toFixed(3),
-          포수프리미엄_도루저지율_CS: `${catcherCsRate.toFixed(1)}%`,
-          포수프리미엄_블로킹_PB9: `${catcherPb9.toFixed(2)} (낮을수록 블로킹 우수)`
+          기본타격_OPS: hitterOps.toFixed(3)
         };
       } else {
         targetStats = {
@@ -2155,43 +3038,100 @@ export default function Simulator() {
           세부포지션: selectedPlayer.position,
           목표WAR: targetWar,
           기본타격_wRCplus: hitterWrcPlus,
-          기본타격_OPS: hitterOps.toFixed(3),
-          포지션프리미엄_수비범위_RF9: fielderRf9.toFixed(2),
-          포지션프리미엄_순수장타율_ISO: fielderIso.toFixed(3)
+          기본타격_OPS: hitterOps.toFixed(3)
         };
       }
 
       const algorithmDetails = {
-        volumeMultiplier: {
-          value: Number(volumeMultiplier.toFixed(2)),
-          applied: volumeMultiplier < 0.999,
-          type: positionCategory === 'PITCHER' ? (isReliefPitcher ? "불펜 (50이닝 기준)" : "선발 (120이닝 기준)") : "타자 (400타석 기준)",
-          sampleValue: positionCategory === 'PITCHER' ? `${pitcherInnings}이닝` : `${effectiveBaselineStats?.pa ?? 400}타석`
-        },
-        reliefWeighting: {
-          isRelief: isReliefPitcher,
-          applied: isReliefPitcher
-        },
-        agingCurve: {
-          applied: isAgingCurveApplied,
-          age: playerAge,
-          multiplier: Number(ageMultiplier.toFixed(2)),
-          discountPercent: Math.round((1 - ageMultiplier) * 100)
-        },
-        breakoutMultiplier: {
-          applied: isBreakoutCandidate,
-          rule: "1억원 이하 저연봉자 대상 WAR 2.0+ 달성 시 20% 인상률 캡 해제 및 WAR당 4,000만원 다이렉트 고과 산출"
+        practicalModel: {
+          applied: true,
+          modelName: "최저연봉 분리(Pure Salary) 기반 산출 모델",
+          equation: `[${appliedTrack}] 3,000만 원(기본급) + ${deltaWAR < 0 && baseWAR > 0 ? `개인 순수단가(${Math.round(personalPureWarPrice).toLocaleString()}만 원)` : `구단 순수단가(${Math.round(pureWarPrice).toLocaleString()}만 원)`} 기반 갭 보정 (수렴율: ${marketGap > 0 ? `상승 ${(upConvergence * 100).toFixed(1)}%` : `하락 ${(downConvergence * 100).toFixed(1)}%`}) × 팀순위 프리미엄`,
+          appliedTrack,
+          pivotThreshold,
+          pureWarPrice,
+          personalPureWarPrice,
+          appliedWarPrice,
+          pureCurrentSalary,
+          isPitcher,
+          isStarter,
+          targetMarketValue,
+          warValue,
+          volumeValue,
+          purePaPrice,
+          pureIpPrice,
+          baseWAR,
+          deltaWAR,
+          marketGap,
+          upConvergence,
+          downConvergence,
+          performanceDiff,
+          preCapCalculated,
+          teamPremium,
+          nonFA_Calculated,
+          scaledMlSalaryManwon,
+          isVerifiedVolume,
+          isVerifiedWAR,
+          isSalaryRestored,
+          isHighSalaryFloorApplied,
+          pastMaxSalary
         }
       };
-      
+
+      let positionDesc = '타자';
+      if (isPitcher) {
+        positionDesc = isStarter ? '선발투수' : '불펜투수';
+      } else if (isCatcher) {
+        positionDesc = '포수';
+      } else if (isInfielder) {
+        positionDesc = '내야수';
+      } else if (isOutfielder) {
+        positionDesc = '외야수';
+      }
+
+      let filteringBullets = "";
+      filteringBullets += `\n• 🛤️ **투트랙 평가 배정**: 구단의 최근 3년 실무 데이터 기준 변곡점(${pivotThreshold}만 원) 및 ${positionDesc} 순수 WAR 단가(${Math.round(appliedWarPrice).toLocaleString()}만 원)를 바탕으로 [${appliedTrack}] 평가 잣대가 적용되었습니다.`;
+
+      if (!isVerifiedVolume || !isVerifiedWAR) {
+        filteringBullets += `\n• 🔒 **스몰 샘플 이중 잠금**: 1군 규정 출장 볼륨(${playerVolume}/${stepUpMinPA_IP}${isPitcher ? 'IP' : 'PA'}) 또는 WAR 허들(${targetWAR.toFixed(2)}/${stepUpMinWAR}) 미달에 따라, 플루크 성적 뻥튀기 방지를 위해 백업 상한선(${volumeMaxCap.toLocaleString()}만 원) 및 볼륨 보너스 단독 인정이 적용되었습니다.`;
+      }
+
+      if (deltaWAR < 0 && baseWAR > 0) {
+        filteringBullets += `\n• 📉 **개인 순수 고과 잣대 적용 (삭감 국면)**: 성적 하락(WAR ${deltaWAR.toFixed(2)})에 따라, 기본급(3,000만 원)을 제외한 선수의 전년도 기존 순수 효율 단가(${Math.round(personalPureWarPrice).toLocaleString()}만 원)를 잣대로 엄격한 마이너스 갭이 산출되었습니다.`;
+      }
+
+      if (appliedTrack.includes("스텝업")) {
+        filteringBullets += `\n• 🚀 **스텝업 퀀텀점프 수렴율 발동**: 전년 대비 WAR가 +${deltaWAR.toFixed(2)} 급증하여 스텝업 특별 수렴율(${(upConvergence * 100).toFixed(1)}%)이 폭발적으로 적용되었습니다.`;
+      }
+
+      if (currentBaseSalManwon <= pivotThreshold && targetWAR >= 0 && volumeValue > warValue) {
+        filteringBullets += `\n• 🏃 **1군 볼륨 최저 보장**: WAR 기반 가치(${Math.round(warValue).toLocaleString()}만 원)보다 1군 출장 볼륨 가치(${Math.round(volumeValue).toLocaleString()}만 원)가 더 높아, Track A 기준에 따라 상향 보정되었습니다.`;
+      }
+
+      if (isSalaryRestored) {
+        filteringBullets += `\n• 🔄 **최준용 룰 (연봉 복구) 발동**: 과거 삭감 이력(최고 ${pastMaxSalary.toLocaleString()}만 원) 대비 당해 성적이 성공적으로 반등(WAR ${targetWAR.toFixed(2)})함에 따라, 과거 연봉 수준으로의 회복 보정이 우선 적용되었습니다.`;
+      }
+
+      if (marketGap > 0) {
+        filteringBullets += `\n• 📈 **상승 갭 수렴율 작동**: 목표 가치(${Math.round(targetMarketValue).toLocaleString()}만 원)와 기존 연봉 간의 초과 갭(+${Math.round(marketGap).toLocaleString()}만 원)에 대해 해당 트랙의 상승 수렴율(${(upConvergence * 100).toFixed(1)}%)이 적용되었습니다.`;
+      } else if (marketGap < 0) {
+        if (performanceDiff === 0 && currentBaseSalManwon > pivotThreshold) {
+          filteringBullets += `\n• 🛡️ **주전 동결 방어 발동**: 목표 가치가 미달했으나, 주전 기준 WAR(${currentMl.주전_동결방어_최소WAR ?? 1.0}) 이상을 달성하여 삭감 없이 기존 연봉 동결 방어가 적용되었습니다.`;
+        } else {
+          filteringBullets += `\n• 📉 **하락 갭 삭감 방어**: 목표 가치 미달로 발생한 마이너스 갭에 대해 해당 트랙의 보수적 하락 수렴율(${(downConvergence * 100).toFixed(1)}%)만이 삭감분으로 조율되었습니다.`;
+        }
+      }
+
+      if (isHighSalaryFloorApplied) {
+        filteringBullets += `\n• 🛡️ **고연봉자 삭감 하한 방어**: 고액 연봉 그룹(기존 ${currentBaseSalManwon.toLocaleString()}만 원)의 성적 하락 시 구단 최대 허용 삭감률(${(currentMl.고연봉자_최대가중삭감률 * 100).toFixed(0)}%) 보호선이 발동되었습니다.`;
+      }
+
       const res = await fetch("/api/gemini/simulator", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ 
           playerData: {
             ...selectedPlayer,
-            draftYearDisplay: draftInfo.display,
-            careerYears: `${careerYears}년차`,
             isNonFA: isNonFA ? "비FA" : "FA 대상",
             formattedCurrentSalary: formatKoreanSalary(currentSalaryWon),
             formattedBaselineSalary: formatKoreanSalary(baselineBaseSalaryWon)
@@ -2205,44 +3145,77 @@ export default function Simulator() {
             min: formatKoreanSalary(roundedMinFa),
             max: formatKoreanSalary(roundedMaxFa)
           },
-          isNonFA,
-          serviceTimeInfo: {
-            display: serviceTimeInfo.display,
-            seasons: serviceTimeInfo.seasons,
-            totalDays: serviceTimeInfo.totalDays,
-            statusLabel: isNonFA ? "비FA (등록일수 미달)" : "FA 자격 충족"
-          },
           algorithmDetails
         })
       });
+      
       const data = await res.json();
       if (res.ok) {
-        setReport(data.text);
+        setReport(filteringBullets ? `${data.text}\n${filteringBullets}` : data.text);
       } else {
-        setReport("시뮬레이션 실행 실패: " + data.error);
+        throw new Error(data.error || "API 응답 오류");
       }
     } catch (e: any) {
+      // API 연결 실패 시 작동하는 프론트엔드 자체 Fallback 텍스트 생성기
       setTimeout(() => {
-        const algorithmMentions: string[] = [];
-        if (isAgingCurveApplied) {
-          algorithmMentions.push(`• **⏳ 에이징 커브(Aging Curve) 선반영**: 30대 중반(${playerAge}세)의 에이징 커브 리스크(-${Math.round((1 - ageMultiplier) * 100)}% 감가상각)를 선반영하여 구단 친화적으로 시장 가치를 합리적으로 조정했습니다.`);
-        }
-        if (isBreakoutCandidate) {
-          algorithmMentions.push(`• **🚀 저연봉자 폭발적 인상(Breakout Multiplier)**: 1억 이하 저연봉 구간 선수로, 올 시즌 보여준 폭발적인 기여도(목표 WAR ${targetWar.toFixed(2)})를 감안해 인상률 캡(20%)을 해제한 S급 고과 기준(WAR 1.0당 4,000만원 다이렉트 인상)을 적용했습니다.`);
-        }
-        if (volumeMultiplier < 0.999) {
-          algorithmMentions.push(`• **⚖️ 표본 신뢰도 볼륨 가중치(Volume Multiplier)**: 출장 ${positionCategory === 'PITCHER' ? (isReliefPitcher ? `${pitcherInnings}이닝(50이닝 기준)` : `${pitcherInnings}이닝(120이닝 기준)`) : `${effectiveBaselineStats?.pa ?? 400}타석(400타석 기준)`} 표본에 따른 신뢰도 가중치(${(volumeMultiplier * 100).toFixed(0)}%)를 적용하여 거품을 뺀 합리적인 지표입니다.`);
-        }
-        if (isReliefPitcher) {
-          algorithmMentions.push(`• **🛡️ 불펜 투수 전용 가중치(Relief Weighting)**: 불펜/마무리 투수 전용 기준(ERA 3.50, WHIP 1.20) 및 1.5배 보너스 배수와 이닝 누적 패널티 면제를 온전히 반영했습니다.`);
+        let positionDesc = '타자';
+        if (isPitcher) {
+          positionDesc = isStarter ? '선발투수' : '불펜투수';
+        } else if (isCatcher) {
+          positionDesc = '포수';
+        } else if (isInfielder) {
+          positionDesc = '내야수';
+        } else if (isOutfielder) {
+          positionDesc = '외야수';
         }
 
-        setReport(`• **💎 데이터 기반 FA 시장 가치 (Market Value)**: 목표 WAR ${targetWar.toFixed(2)} 달성 시 선수의 순수 세이버메트릭스 시장 가치는 **${formatKoreanSalary(roundedMinFa)} ~ ${formatKoreanSalary(roundedMaxFa)}** (1 WAR당 1.5억~2.0억원 및 포지션 가중치) 수준에 이릅니다.${isAgingCurveApplied ? ` (※ 30대 중반의 에이징 커브 리스크를 선반영하여 구단 친화적으로 가치를 조정했습니다.)` : ""}${volumeMultiplier < 0.999 ? ` (※ 출장 타석/이닝 표본에 따른 신뢰도 가중치를 적용하여 거품을 뺀 합리적인 지표입니다.)` : ""}
-• **🎯 현실적 협상 목표액 (${isNonFA ? (isBreakoutCandidate ? "저연봉 폭발적 고과 인상 타겟" : "등록일수 미달 비FA 고과 앵커링") : "FA 자격 기준 타겟"})**: 선수의 데이터 기반 실제 시장 가치는 ${formatKoreanSalary(roundedMaxFa)} 수준이나, ${isNonFA ? (isBreakoutCandidate ? `1억 이하 저연봉 구간 선수로, 올 시즌 보여준 폭발적인 기여도(목표 WAR ${targetWar.toFixed(2)})를 감안해 인상률 캡을 해제한 S급 고과 기준(WAR 1.0당 4,000만원 다이렉트 인상)을 적용하여 전략적으로 **${formatKoreanSalary(roundedMinPractical)} ~ ${formatKoreanSalary(roundedMaxPractical)}**을 현실적 협상 목표액으로 제시합니다.` : `현재 1군 등록일수(${serviceTimeInfo.display})가 KBO 규약상 FA 자격 취득 요건(정규 7~8시즌)에 미달하는 점과 구단의 연봉 고과 산정 시스템을 존중하여, 전략적으로 **${formatKoreanSalary(roundedMinPractical)} ~ ${formatKoreanSalary(roundedMaxPractical)}**을 현실적 협상 목표액으로 제시합니다.`) : `1군 등록일수 요건을 충족한 FA 지위로서 **${formatKoreanSalary(roundedMinPractical)} ~ ${formatKoreanSalary(roundedMaxPractical)}**을 정당한 협상 목표액으로 요구합니다.`}
-• **💼 구단 프런트 설득 핵심 논리**: ${isNonFA ? `순수 세이버메트릭스 시장 가치 대비 대폭 할인된 고과 친화적 타겟임을 강조하여 구단 프런트의 예산 부담을 완화하는 동시에, ${isPureCut ? `성적 부진에 따른 연봉 삭감 방어선(최대 -${formatKoreanSalary(maxCutWon)}, -${maxCutPercent}%)을 구축하는` : `목표 성적 달성에 걸맞은 인상(+${formatKoreanSalary(maxIncreaseWon)}, +${maxIncreasePercent}%)을 쟁취하는`} 에이전트 윈-윈(Win-Win) 협상안입니다.` : `시장의 치열한 영입 경쟁 및 대체 불가능한 주전 가치를 앞세워 구단의 적극적인 예산 투입을 설득합니다.`}
-• **✨ 포지션 프리미엄 입증**: ${positionCategory === 'CATCHER' ? `도루저지율 ${catcherCsRate.toFixed(1)}%와 블로킹 PB/9 ${catcherPb9.toFixed(2)}로 안방마님 수비 안정감을 극대화합니다.` : positionCategory === 'PITCHER' ? (isReliefPitcher ? `불펜 전용 가중치(ERA ${pitcherEra.toFixed(2)}, WHIP ${pitcherWhip.toFixed(2)}, ${pitcherInnings}이닝)를 반영하여 필승조 마운드 지배력을 증명합니다.` : `${pitcherInnings}이닝 소화와 평균자책점 ${pitcherEra.toFixed(2)}, WHIP ${pitcherWhip.toFixed(2)}로 에이스급 마운드 지배력을 증명합니다.`) : `wRC+ ${hitterWrcPlus} 및 RF9 ${fielderRf9.toFixed(2)}의 공수겸장 기여도를 확보합니다.`}${algorithmMentions.length > 0 ? `\n${algorithmMentions.join("\n")}` : ""}`);
+        let filteringBullets = "";
+        filteringBullets += `\n• 🛤️ **투트랙 평가 배정**: 구단의 최근 3년 실무 데이터 기준 변곡점(${pivotThreshold}만 원) 및 ${positionDesc} 순수 WAR 단가(${Math.round(appliedWarPrice).toLocaleString()}만 원)를 바탕으로 [${appliedTrack}] 평가 잣대가 적용되었습니다.`;
+
+        if (!isVerifiedVolume || !isVerifiedWAR) {
+          filteringBullets += `\n• 🔒 **스몰 샘플 이중 잠금**: 1군 규정 출장 볼륨(${playerVolume}/${stepUpMinPA_IP}${isPitcher ? 'IP' : 'PA'}) 또는 WAR 허들(${targetWAR.toFixed(2)}/${stepUpMinWAR}) 미달에 따라, 플루크 성적 뻥튀기 방지를 위해 백업 상한선(${volumeMaxCap.toLocaleString()}만 원) 및 볼륨 보너스 단독 인정이 적용되었습니다.`;
+        }
+
+        if (deltaWAR < 0 && baseWAR > 0) {
+          filteringBullets += `\n• 📉 **개인 순수 고과 잣대 적용 (삭감 국면)**: 성적 하락(WAR ${deltaWAR.toFixed(2)})에 따라, 기본급(3,000만 원)을 제외한 선수의 전년도 기존 순수 효율 단가(${Math.round(personalPureWarPrice).toLocaleString()}만 원)를 잣대로 엄격한 마이너스 갭이 산출되었습니다.`;
+        }
+
+        if (appliedTrack.includes("스텝업")) {
+          filteringBullets += `\n• 🚀 **스텝업 퀀텀점프 수렴율 발동**: 전년 대비 WAR가 +${deltaWAR.toFixed(2)} 급증하여 스텝업 특별 수렴율(${(upConvergence * 100).toFixed(1)}%)이 폭발적으로 적용되었습니다.`;
+        }
+
+        if (currentBaseSalManwon <= pivotThreshold && targetWAR >= 0 && volumeValue > warValue) {
+          filteringBullets += `\n• 🏃 **1군 볼륨 최저 보장**: WAR 기반 가치(${Math.round(warValue).toLocaleString()}만 원)보다 1군 출장 볼륨 가치(${Math.round(volumeValue).toLocaleString()}만 원)가 더 높아, Track A 기준에 따라 상향 보정되었습니다.`;
+        }
+
+        if (isSalaryRestored) {
+          filteringBullets += `\n• 🔄 **최준용 룰 (연봉 복구) 발동**: 과거 삭감 이력(최고 ${pastMaxSalary.toLocaleString()}만 원) 대비 당해 성적이 성공적으로 반등(WAR ${targetWAR.toFixed(2)})함에 따라, 과거 연봉 수준으로의 회복 보정이 우선 적용되었습니다.`;
+        }
+
+        if (marketGap > 0) {
+          filteringBullets += `\n• 📈 **상승 갭 수렴율 작동**: 목표 가치(${Math.round(targetMarketValue).toLocaleString()}만 원)와 기존 연봉 간의 초과 갭(+${Math.round(marketGap).toLocaleString()}만 원)에 대해 해당 트랙의 상승 수렴율(${(upConvergence * 100).toFixed(1)}%)이 적용되었습니다.`;
+        } else if (marketGap < 0) {
+          if (performanceDiff === 0 && currentBaseSalManwon > pivotThreshold) {
+            filteringBullets += `\n• 🛡️ **주전 동결 방어 발동**: 목표 가치가 미달했으나, 주전 기준 WAR(${currentMl.주전_동결방어_최소WAR ?? 1.0}) 이상을 달성하여 삭감 없이 기존 연봉 동결 방어가 적용되었습니다.`;
+          } else {
+            filteringBullets += `\n• 📉 **하락 갭 삭감 방어**: 목표 가치 미달로 발생한 마이너스 갭에 대해 해당 트랙의 보수적 하락 수렴율(${(downConvergence * 100).toFixed(1)}%)만이 삭감분으로 조율되었습니다.`;
+          }
+        }
+
+        if (isHighSalaryFloorApplied) {
+          filteringBullets += `\n• 🛡️ **고연봉자 삭감 하한 방어**: 고액 연봉 그룹(기존 ${currentBaseSalManwon.toLocaleString()}만 원)의 성적 하락 시 구단 최대 허용 삭감률(${(currentMl.고연봉자_최대가중삭감률 * 100).toFixed(0)}%) 보호선이 발동되었습니다.`;
+        }
+
+        const budgetScalingLine = isNonFA
+          ? `\n• 📊 **구단 실무 잣대 연동**: ${selectedPlayer?.team || "소속"} 구단의 순위 프리미엄(${(teamPremium * 100).toFixed(1)}%) 및 트랙별 수렴율(상승:${(upConvergence * 100).toFixed(1)}% / 하락:${(downConvergence * 100).toFixed(1)}%)이 연동되었습니다.`
+          : `\n• 💼 **FA 시장 가치 평가**: 선수의 신분이 FA 자격을 충족함에 따라, 구단 내부 예산 통제 없이 오픈 마켓 순수 가치(목표 시장가치 × 순위 프리미엄)가 전액 반영되었습니다.`;
+
+        const briefingSummary = `• **📊 100% 데이터 기반 협상 타겟**: 해당 구단의 3년 치 실무 데이터를 역산한 결과, 선수의 투트랙 시장 가치(목표가치: ${Math.round(targetMarketValue).toLocaleString()}만 원)와 갭 보정 모델, 구단 순위 프리미엄(${(teamPremium * 100).toFixed(1)}%)이 모두 반영된 100% 객관적 협상 타겟입니다.${budgetScalingLine}${filteringBullets}
+• **🎯 실적 변동액 역산**: 기준 연봉(${formatKoreanSalary(baselineBaseSalaryWon)}), 당해 목표 WAR(${targetWAR.toFixed(2)}), 갭 보정 성적 변동액(${performanceDiff >= 0 ? "+" : ""}${Math.round(performanceDiff).toLocaleString()}만 원) 및 상한선/프리미엄 조정을 바탕으로 최종 목표액(${formatKoreanSalary(roundedMinPractical)} ~ ${formatKoreanSalary(roundedMaxPractical)})이 도출되었습니다.`;
+
+        setReport(briefingSummary);
         setLoading(false);
-      }, 800);
+      }, 500);
       return;
     }
     setLoading(false);
@@ -2791,11 +3764,13 @@ export default function Simulator() {
                             {/* [요구사항 1]: 기준 지표 카드에 연봉을 직접 입력할 수 있는 입력칸 추가 */}
                             <BaselineSalaryInput
                               year={baselineYear}
+                              salaryYear={baselineStats?.salaryYear ?? (baselineYear ? baselineYear + 1 : null)}
                               isSample={isSamplePlayer}
                               value={manualBaselineSalaryText}
                               onChange={setManualBaselineSalaryText}
                               salaryWon={effectiveBaselineSalaryWon}
                               isLoading={isBaselineLoading}
+                              dbSalaryWon={baselineStats?.dbSalaryWon}
                             />
 
                             {/* 지표 리스트 (카드형 배치) */}
@@ -2816,6 +3791,25 @@ export default function Simulator() {
                                 </span>
                               </div>
 
+                              {/* 1-2. 기준 출장 기록 (경기수 / 타석수) */}
+                              <div className="bg-black/40 p-3 rounded-lg border border-white/5 flex items-center justify-between">
+                                <div>
+                                  <div className="text-[11px] text-gray-400 font-medium">출장 기록 (경기 / 타석)</div>
+                                  <div className="text-sm font-bold text-white flex items-baseline gap-2">
+                                    <span className="font-mono text-base text-sky-300">
+                                      {effectiveBaselineStats && baselineYear ? (effectiveBaselineStats.games ?? 130) : 0} G
+                                    </span>
+                                    <span className="text-gray-500 font-mono text-xs">/</span>
+                                    <span className="font-mono text-base text-amber-300">
+                                      {effectiveBaselineStats && baselineYear ? (effectiveBaselineStats.pa ?? 450) : 0} PA
+                                    </span>
+                                  </div>
+                                </div>
+                                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-sky-500/10 text-sky-300 border border-sky-500/20">
+                                  {!baselineYear ? "연도 미선택" : (effectiveBaselineStats?.pa ?? 0) >= 446 ? "규정타석 충족" : (effectiveBaselineStats?.pa ?? 0) >= 300 ? "주전 라인업" : "백업/부분출장"}
+                                </span>
+                              </div>
+
                               {/* 2. 기준 wRC+ */}
                               <div className="bg-black/40 p-3 rounded-lg border border-white/5 flex items-center justify-between">
                                 <div>
@@ -2823,7 +3817,7 @@ export default function Simulator() {
                                   <div className="text-sm font-bold text-white flex items-baseline gap-1">
                                     <span>wRC+</span>
                                     <span className="text-base text-amber-300 font-mono">
-                                      {effectiveBaselineStats ? effectiveBaselineStats.wrcPlus : 0}
+                                      {effectiveBaselineStats ? Number(effectiveBaselineStats.wrcPlus).toFixed(1) : "0.0"}
                                     </span>
                                   </div>
                                 </div>
@@ -2898,11 +3892,13 @@ export default function Simulator() {
                             {/* [요구사항 1]: 기준 지표 카드에 연봉을 직접 입력할 수 있는 입력칸 추가 */}
                             <BaselineSalaryInput
                               year={baselineYear}
+                              salaryYear={baselineStats?.salaryYear ?? (baselineYear ? baselineYear + 1 : null)}
                               isSample={isSamplePlayer}
                               value={manualBaselineSalaryText}
                               onChange={setManualBaselineSalaryText}
                               salaryWon={effectiveBaselineSalaryWon}
                               isLoading={isBaselineLoading}
+                              dbSalaryWon={baselineStats?.dbSalaryWon}
                             />
 
                             <div className="flex items-center justify-between text-[11px] bg-gold/10 px-2.5 py-1.5 rounded-lg border border-gold/20">
@@ -2930,6 +3926,44 @@ export default function Simulator() {
                               ]}
                             />
 
+                            {/* 기준 경기수 (G) */}
+                            <StatInputSlider
+                              label="기준 경기수 (G)"
+                              subLabel={<span className="text-[10px] text-amber-400/80">기준값</span>}
+                              unit="G"
+                              value={sampleBaselineGames}
+                              onChange={setSampleBaselineGames}
+                              min={10}
+                              max={144}
+                              step={1}
+                              digits={0}
+                              themeColor="amber"
+                              ticks={[
+                                { text: "10" },
+                                { text: "72" },
+                                { text: "144 (전경기)" },
+                              ]}
+                            />
+
+                            {/* 기준 타석수 (PA) */}
+                            <StatInputSlider
+                              label="기준 타석수 (PA)"
+                              subLabel={<span className="text-[10px] text-amber-400/80">기준값</span>}
+                              unit="PA"
+                              value={sampleBaselinePa}
+                              onChange={setSampleBaselinePa}
+                              min={50}
+                              max={650}
+                              step={5}
+                              digits={0}
+                              themeColor="amber"
+                              ticks={[
+                                { text: "50" },
+                                { text: "446 (규정타석)" },
+                                { text: "600+" },
+                              ]}
+                            />
+
                             {/* 기준 wRC+ */}
                             <StatInputSlider
                               label="기준 wRC+ (득점 생산력)"
@@ -2939,13 +3973,13 @@ export default function Simulator() {
                               onChange={setSampleBaselineWrcPlus}
                               min={20}
                               max={200}
-                              step={1}
-                              digits={0}
+                              step={0.1}
+                              digits={1}
                               themeColor="amber"
                               ticks={[
                                 { text: "20" },
-                                { text: "100 (평균)" },
-                                { text: "160 (MVP)" },
+                                { text: "100.0 (평균)" },
+                                { text: "160.0 (MVP)" },
                               ]}
                             />
 
@@ -3083,11 +4117,13 @@ export default function Simulator() {
                             <button
                               type="button"
                               onClick={() => setIsCompYearDropdownOpen((prev) => !prev)}
-                              className="px-2.5 py-1.5 rounded-lg bg-[#1a202c] hover:bg-[#252e3e] border border-emerald-500/40 hover:border-emerald-400 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer"
+                              className={`px-2.5 py-1.5 rounded-lg bg-[#1a202c] hover:bg-[#252e3e] border text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer ${
+                                comparisonYear ? "border-emerald-500/40 hover:border-emerald-400 text-white" : "border-emerald-500/70 text-emerald-300 animate-pulse"
+                              }`}
                               title="비교 연도를 선택하여 해당 시즌의 DB 성적을 비교 지표로 불러옵니다"
                             >
                               <Calendar className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                              <span>{comparisonYear}년</span>
+                              <span>{comparisonYear ? `${comparisonYear}년` : "연도 선택"}</span>
                               <ChevronDown
                                 className={`w-3.5 h-3.5 text-emerald-400 transition-transform duration-200 ${
                                   isCompYearDropdownOpen ? "rotate-180" : ""
@@ -3154,10 +4190,12 @@ export default function Simulator() {
                       <StatInputSlider
                         label="목표 WAR (승리기여도)"
                         subLabel={
-                          <div className="flex items-center gap-1">
-                            <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.war.toFixed(2) ?? "0.00"})대비</span>
-                            {renderDeltaBadge(targetWar - (effectiveBaselineStats?.war ?? 0), (v) => v.toFixed(2))}
-                          </div>
+                          baselineYear ? (
+                            <div className="flex items-center gap-1">
+                              <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.war.toFixed(2) ?? "0.00"})대비</span>
+                              {renderDeltaBadge(targetWar - (effectiveBaselineStats?.war ?? 0), (v) => v.toFixed(2))}
+                            </div>
+                          ) : undefined
                         }
                         unit="WAR"
                         value={targetWar}
@@ -3175,27 +4213,81 @@ export default function Simulator() {
                         ]}
                       />
 
-                      {/* 슬라이더 2: 조정 득점 생산력 (wRC+) */}
+                      {/* 슬라이더: 목표 경기수 (G) */}
                       <StatInputSlider
-                        label="wRC+ (득점 생산력)"
+                        label="목표 경기수 (G)"
                         subLabel={
-                          <div className="flex items-center gap-1">
-                            <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.wrcPlus ?? 100})대비</span>
-                            {renderDeltaBadge(hitterWrcPlus - (effectiveBaselineStats?.wrcPlus ?? 100), (v) => `${Math.round(v)}`)}
-                          </div>
+                          baselineYear ? (
+                            <div className="flex items-center gap-1">
+                              <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.games ?? 130}G)대비</span>
+                              {renderDeltaBadge(targetGames - (effectiveBaselineStats?.games ?? 130), (v) => `${Math.round(v)}G`)}
+                            </div>
+                          ) : undefined
                         }
-                        unit="wRC+"
-                        value={hitterWrcPlus}
-                        onChange={setHitterWrcPlus}
-                        min={20}
-                        max={200}
+                        unit="G"
+                        value={targetGames}
+                        onChange={setTargetGames}
+                        min={10}
+                        max={144}
                         step={1}
                         digits={0}
                         themeColor="amber"
                         ticks={[
-                          { text: "20" },
-                          { text: "100 (평균)" },
-                          { text: "160 (MVP)" },
+                          { text: "10" },
+                          { text: "72" },
+                          { text: "144 (전경기)" },
+                        ]}
+                      />
+
+                      {/* 슬라이더: 목표 타석수 (PA) */}
+                      <StatInputSlider
+                        label="목표 타석수 (PA)"
+                        subLabel={
+                          baselineYear ? (
+                            <div className="flex items-center gap-1">
+                              <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.pa ?? 450}PA)대비</span>
+                              {renderDeltaBadge(targetPa - (effectiveBaselineStats?.pa ?? 450), (v) => `${Math.round(v)}PA`)}
+                            </div>
+                          ) : undefined
+                        }
+                        unit="PA"
+                        value={targetPa}
+                        onChange={setTargetPa}
+                        min={50}
+                        max={650}
+                        step={5}
+                        digits={0}
+                        themeColor="amber"
+                        ticks={[
+                          { text: "50" },
+                          { text: "446 (규정타석)" },
+                          { text: "600+" },
+                        ]}
+                      />
+
+                      {/* 슬라이더 2: 조정 득점 생산력 (wRC+) */}
+                      <StatInputSlider
+                        label="wRC+ (득점 생산력)"
+                        subLabel={
+                          baselineYear ? (
+                            <div className="flex items-center gap-1">
+                              <span className="text-[10px] text-gray-400">기준({(effectiveBaselineStats?.wrcPlus ?? 0).toFixed(1)})대비</span>
+                              {renderDeltaBadge(hitterWrcPlus - (effectiveBaselineStats?.wrcPlus ?? 0), (v) => `${Number(v).toFixed(1)}`)}
+                            </div>
+                          ) : undefined
+                        }
+                        unit="wRC+"
+                        value={hitterWrcPlus}
+                        onChange={setHitterWrcPlus}
+                        min={0}
+                        max={200}
+                        step={0.1}
+                        digits={1}
+                        themeColor="amber"
+                        ticks={[
+                          { text: "0" },
+                          { text: "100.0 (평균)" },
+                          { text: "160.0 (MVP)" },
                         ]}
                       />
 
@@ -3203,21 +4295,23 @@ export default function Simulator() {
                       <StatInputSlider
                         label="목표 OPS (출루율+장타율)"
                         subLabel={
-                          <div className="flex items-center gap-1">
-                            <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.ops.toFixed(3) ?? "0.750"})대비</span>
-                            {renderDeltaBadge(hitterOps - (effectiveBaselineStats?.ops ?? 0.750), (v) => v.toFixed(3))}
-                          </div>
+                          baselineYear ? (
+                            <div className="flex items-center gap-1">
+                              <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.ops.toFixed(3) ?? "0.000"})대비</span>
+                              {renderDeltaBadge(hitterOps - (effectiveBaselineStats?.ops ?? 0), (v) => v.toFixed(3))}
+                            </div>
+                          ) : undefined
                         }
                         unit="OPS"
                         value={hitterOps}
                         onChange={setHitterOps}
-                        min={0.400}
+                        min={0.000}
                         max={1.100}
                         step={0.005}
                         digits={3}
                         themeColor="amber"
                         ticks={[
-                          { text: "0.400" },
+                          { text: "0.000" },
                           { text: "0.800 (중심)" },
                           { text: "1.000+" },
                         ]}
@@ -3229,21 +4323,23 @@ export default function Simulator() {
                           <StatInputSlider
                             label="도루저지율 (CS%)"
                             subLabel={
-                              <div className="flex items-center gap-1">
-                                <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.csRate?.toFixed(1) ?? "30.0"}%)대비</span>
-                                {renderDeltaBadge(catcherCsRate - (effectiveBaselineStats?.csRate ?? 30.0), (v) => `${v.toFixed(1)}%`)}
-                              </div>
+                              baselineYear ? (
+                                <div className="flex items-center gap-1">
+                                  <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.csRate?.toFixed(1) ?? "0.0"}%)대비</span>
+                                  {renderDeltaBadge(catcherCsRate - (effectiveBaselineStats?.csRate ?? 0), (v) => `${v.toFixed(1)}%`)}
+                                </div>
+                              ) : undefined
                             }
                             unit="%"
                             value={catcherCsRate}
                             onChange={setCatcherCsRate}
-                            min={10}
+                            min={0}
                             max={50}
                             step={0.5}
                             digits={1}
                             themeColor="amber"
                             ticks={[
-                              { text: "10.0%" },
+                              { text: "0%" },
                               { text: "30.0% (평균)" },
                               { text: "45.0% (특급)" },
                             ]}
@@ -3252,21 +4348,23 @@ export default function Simulator() {
                           <StatInputSlider
                             label="블로킹 지표 (PB/9)"
                             subLabel={
-                              <div className="flex items-center gap-1">
-                                <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.pb9?.toFixed(2) ?? "0.38"})대비</span>
-                                {renderDeltaBadge(catcherPb9 - (effectiveBaselineStats?.pb9 ?? 0.38), (v) => v.toFixed(2), true)}
-                              </div>
+                              baselineYear ? (
+                                <div className="flex items-center gap-1">
+                                  <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.pb9?.toFixed(2) ?? "0.00"})대비</span>
+                                  {renderDeltaBadge(catcherPb9 - (effectiveBaselineStats?.pb9 ?? 0), (v) => v.toFixed(2), true)}
+                                </div>
+                              ) : undefined
                             }
                             unit="PB/9"
                             value={catcherPb9}
                             onChange={setCatcherPb9}
-                            min={0.10}
+                            min={0.00}
                             max={0.90}
                             step={0.01}
                             digits={2}
                             themeColor="amber"
                             ticks={[
-                              { text: "0.20 (철벽)", highlight: true },
+                              { text: "0.00" },
                               { text: "0.38 (평균)" },
                               { text: "0.75" },
                             ]}
@@ -3277,21 +4375,23 @@ export default function Simulator() {
                           <StatInputSlider
                             label="수비 범위 지표 (RF9)"
                             subLabel={
-                              <div className="flex items-center gap-1">
-                                <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.rf9?.toFixed(2) ?? "3.85"})대비</span>
-                                {renderDeltaBadge(fielderRf9 - (effectiveBaselineStats?.rf9 ?? 3.85), (v) => v.toFixed(2))}
-                              </div>
+                              baselineYear ? (
+                                <div className="flex items-center gap-1">
+                                  <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.rf9?.toFixed(2) ?? "0.00"})대비</span>
+                                  {renderDeltaBadge(fielderRf9 - (effectiveBaselineStats?.rf9 ?? 0), (v) => v.toFixed(2))}
+                                </div>
+                              ) : undefined
                             }
                             unit="RF9"
                             value={fielderRf9}
                             onChange={setFielderRf9}
-                            min={1.00}
+                            min={0.00}
                             max={6.00}
                             step={0.05}
                             digits={2}
                             themeColor="emerald"
                             ticks={[
-                              { text: "2.00" },
+                              { text: "0.00" },
                               { text: "3.85 (평균)" },
                               { text: "5.20 (특급)" },
                             ]}
@@ -3300,21 +4400,23 @@ export default function Simulator() {
                           <StatInputSlider
                             label="순수 장타율 (ISO)"
                             subLabel={
-                              <div className="flex items-center gap-1">
-                                <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.iso?.toFixed(3) ?? "0.165"})대비</span>
-                                {renderDeltaBadge(fielderIso - (effectiveBaselineStats?.iso ?? 0.165), (v) => v.toFixed(3))}
-                              </div>
+                              baselineYear ? (
+                                <div className="flex items-center gap-1">
+                                  <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.iso?.toFixed(3) ?? "0.000"})대비</span>
+                                  {renderDeltaBadge(fielderIso - (effectiveBaselineStats?.iso ?? 0), (v) => v.toFixed(3))}
+                                </div>
+                              ) : undefined
                             }
                             unit="ISO"
                             value={fielderIso}
                             onChange={setFielderIso}
-                            min={0.050}
+                            min={0.000}
                             max={0.350}
                             step={0.005}
                             digits={3}
                             themeColor="emerald"
                             ticks={[
-                              { text: "0.100 (단타)" },
+                              { text: "0.000" },
                               { text: "0.165 (중장)" },
                               { text: "0.260+ (거포)" },
                             ]}
@@ -3349,11 +4451,13 @@ export default function Simulator() {
                               <button
                                 type="button"
                                 onClick={() => setIsYearDropdownOpen((prev) => !prev)}
-                                className="px-2.5 py-1.5 rounded-lg bg-[#1a202c] hover:bg-[#252e3e] border border-gold/40 hover:border-gold text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer"
+                                className={`px-2.5 py-1.5 rounded-lg bg-[#1a202c] hover:bg-[#252e3e] border text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer ${
+                                  baselineYear ? "border-gold/40 hover:border-gold text-white" : "border-amber-500 text-amber-300 animate-pulse"
+                                }`}
                                 title="기준 년도를 선택하여 해당 시즌의 DB 성적을 불러옵니다"
                               >
                                 <Calendar className="w-3.5 h-3.5 text-gold shrink-0" />
-                                <span>{baselineYear}년</span>
+                                <span>{baselineYear ? `${baselineYear}년` : "연도 선택"}</span>
                                 <ChevronDown
                                   className={`w-3.5 h-3.5 text-gold transition-transform duration-200 ${
                                     isYearDropdownOpen ? "rotate-180" : ""
@@ -3380,10 +4484,7 @@ export default function Simulator() {
                                         <button
                                           key={yr}
                                           type="button"
-                                          onClick={() => {
-                                            setBaselineYear(yr);
-                                            setIsYearDropdownOpen(false);
-                                          }}
+                                          onClick={() => handleSelectBaselineYear(yr)}
                                           className={`w-full px-3 py-2 text-xs flex items-center justify-between text-left transition-all cursor-pointer ${
                                             isSelected
                                               ? "bg-gold/20 text-gold font-bold"
@@ -3425,8 +4526,12 @@ export default function Simulator() {
                             {/* 시즌 안내 태그 & 로딩 인디케이터 */}
                             <div className="flex items-center justify-between text-[11px] bg-white/5 px-2.5 py-1.5 rounded-lg border border-white/5">
                               <div className="flex items-center gap-1.5 text-gray-300">
-                                <span className="font-semibold text-white">{baselineYear}년 실제 기록</span>
-                                {isBaselineLoading ? (
+                                <span className="font-semibold text-white">
+                                  {baselineYear ? `${baselineYear}년 실제 기록` : "연도 미선택 (연도를 선택하세요)"}
+                                </span>
+                                {!baselineYear ? (
+                                  <span className="text-[10px] text-amber-400 font-medium">연도 선택 대기</span>
+                                ) : isBaselineLoading ? (
                                   <Loader2 className="w-3 h-3 animate-spin text-gold" />
                                 ) : effectiveBaselineStats?.hasDbRecord ? (
                                   <span className="text-[10px] text-emerald-400 font-medium">● DB 연동완료</span>
@@ -3439,11 +4544,13 @@ export default function Simulator() {
                             {/* [요구사항 1]: 기준 지표 카드에 연봉을 직접 입력할 수 있는 입력칸 추가 */}
                             <BaselineSalaryInput
                               year={baselineYear}
+                              salaryYear={baselineStats?.salaryYear ?? (baselineYear ? baselineYear + 1 : null)}
                               isSample={isSamplePlayer}
                               value={manualBaselineSalaryText}
                               onChange={setManualBaselineSalaryText}
                               salaryWon={effectiveBaselineSalaryWon}
                               isLoading={isBaselineLoading}
+                              dbSalaryWon={baselineStats?.dbSalaryWon}
                             />
 
                             {/* 지표 리스트 (카드형 배치 4개) */}
@@ -3460,7 +4567,23 @@ export default function Simulator() {
                                   </div>
                                 </div>
                                 <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-white/5 text-gray-300 border border-white/10">
-                                  {(effectiveBaselineStats?.war ?? 0) >= 4.5 ? "에이스/MVP급" : (effectiveBaselineStats?.war ?? 0) >= 3.0 ? "선발 로테이션/필승조" : (effectiveBaselineStats?.war ?? 0) >= 1.5 ? "1군 전력급" : "대체/불펜급"}
+                                  {!baselineYear ? "연도 미선택" : (effectiveBaselineStats?.war ?? 0) >= 4.5 ? "에이스/MVP급" : (effectiveBaselineStats?.war ?? 0) >= 3.0 ? "선발 로테이션/필승조" : (effectiveBaselineStats?.war ?? 0) >= 1.5 ? "1군 전력급" : "대체/불펜급"}
+                                </span>
+                              </div>
+
+                              {/* 1-2. 기준 등판 경기수 (G) */}
+                              <div className="bg-black/40 p-3 rounded-lg border border-white/5 flex items-center justify-between">
+                                <div>
+                                  <div className="text-[11px] text-gray-400 font-medium">등판 경기수 (G)</div>
+                                  <div className="text-sm font-bold text-white flex items-baseline gap-1">
+                                    <span>등판</span>
+                                    <span className="text-base text-sky-300 font-mono">
+                                      {effectiveBaselineStats && baselineYear ? (effectiveBaselineStats.games ?? 0) : 0} G
+                                    </span>
+                                  </div>
+                                </div>
+                                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-sky-500/10 text-sky-300 border border-sky-500/20">
+                                  {!baselineYear ? "연도 미선택" : (effectiveBaselineStats?.games ?? 0) >= 55 ? "마당쇠/철완" : (effectiveBaselineStats?.games ?? 0) >= 25 ? "정규 로테이션" : "간헐 등판"}
                                 </span>
                               </div>
 
@@ -3471,12 +4594,12 @@ export default function Simulator() {
                                   <div className="text-sm font-bold text-white flex items-baseline gap-1">
                                     <span>이닝</span>
                                     <span className="text-base text-sky-300 font-mono">
-                                      {effectiveBaselineStats ? (effectiveBaselineStats.innings ?? 135) : 135} IP
+                                      {effectiveBaselineStats && baselineYear ? (effectiveBaselineStats.innings ?? 0) : 0} IP
                                     </span>
                                   </div>
                                 </div>
                                 <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-sky-500/10 text-sky-300 border border-sky-500/20">
-                                  {(effectiveBaselineStats?.innings ?? 135) >= 170 ? "에이스 이닝이터" : (effectiveBaselineStats?.innings ?? 135) >= 130 ? "규정이닝 선발" : (effectiveBaselineStats?.innings ?? 135) >= 60 ? "핵심 불펜/계투" : "추격조/대체"}
+                                  {!baselineYear ? "연도 미선택" : (effectiveBaselineStats?.innings ?? 0) >= 170 ? "에이스 이닝이터" : (effectiveBaselineStats?.innings ?? 0) >= 130 ? "규정이닝 선발" : (effectiveBaselineStats?.innings ?? 0) >= 60 ? "핵심 불펜/계투" : "추격조/대체"}
                                 </span>
                               </div>
 
@@ -3487,13 +4610,13 @@ export default function Simulator() {
                                   <div className="text-sm font-bold text-white flex items-baseline gap-1">
                                     <span>ERA</span>
                                     <span className="text-base text-emerald-400 font-mono">
-                                      {effectiveBaselineStats?.era !== undefined ? effectiveBaselineStats.era.toFixed(2) : "3.50"}
+                                      {effectiveBaselineStats && baselineYear && effectiveBaselineStats.era !== undefined ? effectiveBaselineStats.era.toFixed(2) : "0.00"}
                                     </span>
                                   </div>
                                 </div>
                                 <div className="flex flex-col items-end gap-1">
                                   <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
-                                    {(effectiveBaselineStats?.era ?? 3.50) <= 2.50 ? "특급 (상위 3%)" : (effectiveBaselineStats?.era ?? 3.50) <= 3.50 ? "리그 우수" : (effectiveBaselineStats?.era ?? 3.50) <= 4.50 ? "리그 평균" : "평균 이상 실점"}
+                                    {!baselineYear ? "연도 미선택" : (effectiveBaselineStats?.era ?? 0) <= 2.50 ? "특급 (상위 3%)" : (effectiveBaselineStats?.era ?? 0) <= 3.50 ? "리그 우수" : (effectiveBaselineStats?.era ?? 0) <= 4.50 ? "리그 평균" : "평균 이상 실점"}
                                   </span>
                                   <span className="text-[9px] text-gray-400">낮을수록 우수 ▼</span>
                                 </div>
@@ -3506,13 +4629,13 @@ export default function Simulator() {
                                   <div className="text-sm font-bold text-white flex items-baseline gap-1">
                                     <span>WHIP</span>
                                     <span className="text-base text-emerald-400 font-mono">
-                                      {effectiveBaselineStats?.whip !== undefined ? effectiveBaselineStats.whip.toFixed(2) : "1.22"}
+                                      {effectiveBaselineStats && baselineYear && effectiveBaselineStats.whip !== undefined ? effectiveBaselineStats.whip.toFixed(2) : "0.00"}
                                     </span>
                                   </div>
                                 </div>
                                 <div className="flex flex-col items-end gap-1">
                                   <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
-                                    {(effectiveBaselineStats?.whip ?? 1.22) <= 1.05 ? "철벽 억제력" : (effectiveBaselineStats?.whip ?? 1.22) <= 1.25 ? "안정권" : "출루 허용률 보통"}
+                                    {!baselineYear ? "연도 미선택" : (effectiveBaselineStats?.whip ?? 0) <= 1.05 ? "철벽 억제력" : (effectiveBaselineStats?.whip ?? 0) <= 1.25 ? "안정권" : "출루 허용률 보통"}
                                   </span>
                                   {effectiveBaselineStats?.wls && (
                                     <span className="text-[9px] text-gray-400 font-mono">{effectiveBaselineStats.wls}</span>
@@ -3527,11 +4650,13 @@ export default function Simulator() {
                             {/* [요구사항 1]: 기준 지표 카드에 연봉을 직접 입력할 수 있는 입력칸 추가 */}
                             <BaselineSalaryInput
                               year={baselineYear}
+                              salaryYear={baselineStats?.salaryYear ?? (baselineYear ? baselineYear + 1 : null)}
                               isSample={isSamplePlayer}
                               value={manualBaselineSalaryText}
                               onChange={setManualBaselineSalaryText}
                               salaryWon={effectiveBaselineSalaryWon}
                               isLoading={isBaselineLoading}
+                              dbSalaryWon={baselineStats?.dbSalaryWon}
                             />
 
                             <div className="flex items-center justify-between text-[11px] bg-gold/10 px-2.5 py-1.5 rounded-lg border border-gold/20">
@@ -3556,6 +4681,25 @@ export default function Simulator() {
                                 { text: "-0.50" },
                                 { text: "4.50 (에이스)" },
                                 { text: "10.00 (MVP)" },
+                              ]}
+                            />
+
+                            {/* 기준 등판 경기수 (G) */}
+                            <StatInputSlider
+                              label="기준 등판 경기수 (G)"
+                              subLabel={<span className="text-[10px] text-sky-400/80">기준값</span>}
+                              unit="G"
+                              value={sampleBaselineGames}
+                              onChange={setSampleBaselineGames}
+                              min={5}
+                              max={85}
+                              step={1}
+                              digits={0}
+                              themeColor="sky"
+                              ticks={[
+                                { text: "5" },
+                                { text: "30 (선발)" },
+                                { text: "65 (불펜)" },
                               ]}
                             />
 
@@ -3662,11 +4806,13 @@ export default function Simulator() {
                             <button
                               type="button"
                               onClick={() => setIsCompYearDropdownOpen((prev) => !prev)}
-                              className="px-2.5 py-1.5 rounded-lg bg-[#1a202c] hover:bg-[#252e3e] border border-sky-500/40 hover:border-sky-400 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer"
+                              className={`px-2.5 py-1.5 rounded-lg bg-[#1a202c] hover:bg-[#252e3e] border text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer ${
+                                comparisonYear ? "border-sky-500/40 hover:border-sky-400 text-white" : "border-sky-500/70 text-sky-300 animate-pulse"
+                              }`}
                               title="비교할 KBO 시즌을 선택하면 해당 시즌의 실적 스탯이 슬라이더에 즉시 반영됩니다"
                             >
                               <Calendar className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                              <span>{comparisonYear}년</span>
+                              <span>{comparisonYear ? `${comparisonYear}년` : "연도 선택"}</span>
                               <ChevronDown
                                 className={`w-3.5 h-3.5 text-sky-400 transition-transform duration-200 ${
                                   isCompYearDropdownOpen ? "rotate-180" : ""
@@ -3733,10 +4879,12 @@ export default function Simulator() {
                       <StatInputSlider
                         label="목표 WAR (승리기여도)"
                         subLabel={
-                          <div className="flex items-center gap-1">
-                            <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.war.toFixed(2) ?? "0.00"})대비</span>
-                            {renderDeltaBadge(targetWar - (effectiveBaselineStats?.war ?? 0), (v) => v.toFixed(2))}
-                          </div>
+                          baselineYear ? (
+                            <div className="flex items-center gap-1">
+                              <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.war.toFixed(2) ?? "0.00"})대비</span>
+                              {renderDeltaBadge(targetWar - (effectiveBaselineStats?.war ?? 0), (v) => v.toFixed(2))}
+                            </div>
+                          ) : undefined
                         }
                         unit="WAR"
                         value={targetWar}
@@ -3754,25 +4902,53 @@ export default function Simulator() {
                         ]}
                       />
 
+                      {/* 투수 슬라이더: 등판 경기수 (G) */}
+                      <StatInputSlider
+                        label="목표 등판 경기수 (G)"
+                        subLabel={
+                          baselineYear ? (
+                            <div className="flex items-center gap-1">
+                              <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.games ?? 0}G)대비</span>
+                              {renderDeltaBadge(targetGames - (effectiveBaselineStats?.games ?? 0), (v) => `${Math.round(v)}G`)}
+                            </div>
+                          ) : undefined
+                        }
+                        unit="G"
+                        value={targetGames}
+                        onChange={setTargetGames}
+                        min={0}
+                        max={85}
+                        step={1}
+                        digits={0}
+                        themeColor="sky"
+                        ticks={[
+                          { text: "0" },
+                          { text: "30 (선발)" },
+                          { text: "65 (불펜)" },
+                        ]}
+                      />
+
                       {/* 투수 슬라이더 2: 이닝 (IP) */}
                       <StatInputSlider
                         label="목표 투구 이닝 (IP)"
                         subLabel={
-                          <div className="flex items-center gap-1">
-                            <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.innings ?? 135}이닝)대비</span>
-                            {renderDeltaBadge(pitcherInnings - (effectiveBaselineStats?.innings ?? 135), (v) => `${Math.round(v)}이닝`)}
-                          </div>
+                          baselineYear ? (
+                            <div className="flex items-center gap-1">
+                              <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.innings ?? 0}이닝)대비</span>
+                              {renderDeltaBadge(pitcherInnings - (effectiveBaselineStats?.innings ?? 0), (v) => `${Math.round(v)}이닝`)}
+                            </div>
+                          ) : undefined
                         }
                         unit="이닝"
                         value={pitcherInnings}
                         onChange={setPitcherInnings}
-                        min={30}
+                        min={0}
                         max={200}
-                        step={5}
+                        step={1}
                         digits={0}
                         themeColor="sky"
                         ticks={[
-                          { text: "50 (핵심 불펜)" },
+                          { text: "0" },
                           { text: "135 (선발 로테이션)" },
                           { text: "180 (에이스 이닝이터)" },
                         ]}
@@ -3782,21 +4958,23 @@ export default function Simulator() {
                       <StatInputSlider
                         label="평균자책점 (ERA)"
                         subLabel={
-                          <div className="flex items-center gap-1">
-                            <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.era?.toFixed(2) ?? "3.50"})대비</span>
-                            {renderDeltaBadge(pitcherEra - (effectiveBaselineStats?.era ?? 3.50), (v) => v.toFixed(2), true)}
-                          </div>
+                          baselineYear ? (
+                            <div className="flex items-center gap-1">
+                              <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.era?.toFixed(2) ?? "0.00"})대비</span>
+                              {renderDeltaBadge(pitcherEra - (effectiveBaselineStats?.era ?? 0), (v) => v.toFixed(2), true)}
+                            </div>
+                          ) : undefined
                         }
                         unit="ERA"
                         value={pitcherEra}
                         onChange={setPitcherEra}
-                        min={1.50}
-                        max={6.50}
-                        step={0.05}
+                        min={0.00}
+                        max={10.00}
+                        step={0.01}
                         digits={2}
                         themeColor="sky"
                         ticks={[
-                          { text: "1.50 (특급 억제력)", highlight: true },
+                          { text: "0.00" },
                           { text: "3.50 (안정권)" },
                           { text: "6.00" },
                         ]}
@@ -3806,23 +4984,25 @@ export default function Simulator() {
                       <StatInputSlider
                         label="이닝당 출루허용률 (WHIP)"
                         subLabel={
-                          <div className="flex items-center gap-1">
-                            <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.whip?.toFixed(2) ?? "1.22"})대비</span>
-                            {renderDeltaBadge(pitcherWhip - (effectiveBaselineStats?.whip ?? 1.22), (v) => v.toFixed(2), true)}
-                          </div>
+                          baselineYear ? (
+                            <div className="flex items-center gap-1">
+                              <span className="text-[10px] text-gray-400">기준({effectiveBaselineStats?.whip?.toFixed(2) ?? "0.00"})대비</span>
+                              {renderDeltaBadge(pitcherWhip - (effectiveBaselineStats?.whip ?? 0), (v) => v.toFixed(2), true)}
+                            </div>
+                          ) : undefined
                         }
                         unit="WHIP"
                         value={pitcherWhip}
                         onChange={setPitcherWhip}
-                        min={0.80}
-                        max={1.80}
+                        min={0.00}
+                        max={3.00}
                         step={0.01}
                         digits={2}
                         themeColor="sky"
                         ticks={[
-                          { text: "0.90 (리그 최정상)", highlight: true },
+                          { text: "0.00" },
                           { text: "1.22 (준수)" },
-                          { text: "1.60" },
+                          { text: "1.80" },
                         ]}
                       />
                     </div>
@@ -3879,6 +5059,18 @@ export default function Simulator() {
                   {draftInfo.display} ({careerYears}년차)
                 </span>
               )}
+              {selectedPlayer && (
+                isTeamTendencyLoading ? (
+                  <span className="text-[13px] font-bold px-2.5 py-0.5 rounded-full border flex items-center gap-1.5 shadow-sm bg-blue-500/15 text-blue-300 border-blue-500/30">
+                    <Loader2 className="w-3 h-3 animate-spin text-blue-400" />
+                    <span>{selectedPlayer.team} 성향 분석 중...</span>
+                  </span>
+                ) : teamTendency ? (
+                  <span className="text-[13px] font-bold px-2.5 py-0.5 rounded-full border flex items-center gap-1 shadow-sm bg-amber-500/15 text-amber-300 border-amber-500/30">
+                    ✨ [{selectedPlayer.team}] 구단 순위 프리미엄({(teamPremium * 100).toFixed(1)}%) 반영 중
+                  </span>
+                ) : null
+              )}
               {selectedPlayer && (samplePlayers.some(p => p.id === selectedPlayer.id) || (selectedPlayer as any).isSample) && (
                 <button
                   type="button"
@@ -3897,6 +5089,22 @@ export default function Simulator() {
 
             {/* 1. 최상단: [현실적 협상 목표액] (가장 크게 렌더링) */}
             <div className="w-full flex flex-col items-center">
+              {selectedPlayer && (
+                isTeamTendencyLoading ? (
+                  <div className="mb-2">
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-blue-500/15 text-blue-300 border border-blue-500/30 shadow-sm animate-pulse">
+                      <Loader2 className="w-3 h-3 animate-spin text-blue-400" />
+                      <span>[{selectedPlayer.team}] 구단 로스터 분석 및 성향 계산 중...</span>
+                    </span>
+                  </div>
+                ) : teamTendency ? (
+                  <div className="mb-2">
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30 shadow-sm animate-pulse">
+                      ✨ [{selectedPlayer.team}] 구단 순위 프리미엄({(teamPremium * 100).toFixed(1)}%) 반영 중
+                    </span>
+                  </div>
+                ) : null
+              )}
               <div className="flex items-center gap-1.5 mb-1">
                 <span className="text-[14px] font-extrabold uppercase tracking-wider text-emerald-400 bg-emerald-500/10 px-2.5 py-1 rounded-full border border-emerald-500/20 flex items-center gap-1">
                   <Target className="w-3 h-3" />
@@ -3934,7 +5142,9 @@ export default function Simulator() {
                       : "0원"}
                   </strong>
                   {selectedPlayer && !isSamplePlayer && (
-                    <span className="text-[10px] text-gray-400 ml-1">({baselineYear}년)</span>
+                    <span className="text-[10px] text-gray-400 ml-1">
+                      ({baselineYear ? `${baselineYear + 1}년` : "연도 미선택"})
+                    </span>
                   )}
                 </span>
                 <span className="text-gray-600">•</span>

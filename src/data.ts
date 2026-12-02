@@ -205,6 +205,11 @@ export const KBO_AGENCY_DB_METADATA: Record<string, { draftYear: number; service
 };
 
 /**
+ * KBO 마스터 DB / Roster_History_DB 기준 연도별 확정 연봉 (하드코딩 배제, 순수 DB 연동 구조)
+ */
+export const KBO_HISTORICAL_SALARIES: Record<string, Record<number, number>> = {};
+
+/**
  * 선수 연봉 원(KRW) 단위 및 DB 메타데이터(입단연도, 등록일수, WAR) 정규화 헬퍼 함수
  * - 500억원 초과 비정상적인 값(과거 중복 10,000 곱셈 오류) 복원
  * - 500만 미만 값(만원 단위 입력: 예: 6000)은 원 단위(60,000,000)로 보정

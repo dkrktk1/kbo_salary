@@ -214,7 +214,7 @@ export const POSITION_AXES: Record<PositionGroup, AxisConfig[]> = {
       subject: "타격 생산성 (wRC+)",
       key: "wRC+",
       maxStandard: 200,
-      formatRaw: (v) => (v !== undefined && v !== null && !isNaN(v) ? `${Math.round(v)}` : "데이터 없음"),
+      formatRaw: (v) => (v !== undefined && v !== null && !isNaN(v) ? Number(v).toFixed(1) : "데이터 없음"),
       calcScore: (v) => (v !== undefined && v !== null && !isNaN(v) ? Math.min(100, Math.max(0, Math.round((v / 200) * 100))) : 50),
     },
     {
@@ -269,7 +269,7 @@ export const POSITION_AXES: Record<PositionGroup, AxisConfig[]> = {
       subject: "타격 생산성 (wRC+)",
       key: "wRC+",
       maxStandard: 200,
-      formatRaw: (v) => (v !== undefined && v !== null && !isNaN(v) ? `${Math.round(v)}` : "데이터 없음"),
+      formatRaw: (v) => (v !== undefined && v !== null && !isNaN(v) ? Number(v).toFixed(1) : "데이터 없음"),
       calcScore: (v) => (v !== undefined && v !== null && !isNaN(v) ? Math.min(100, Math.max(0, Math.round((v / 200) * 100))) : 50),
     },
     {
@@ -313,7 +313,7 @@ export const POSITION_AXES: Record<PositionGroup, AxisConfig[]> = {
       subject: "타격 생산성 (wRC+)",
       key: "wRC+",
       maxStandard: 200,
-      formatRaw: (v) => (v !== undefined && v !== null && !isNaN(v) ? `${Math.round(v)}` : "데이터 없음"),
+      formatRaw: (v) => (v !== undefined && v !== null && !isNaN(v) ? Number(v).toFixed(1) : "데이터 없음"),
       calcScore: (v) => (v !== undefined && v !== null && !isNaN(v) ? Math.min(100, Math.max(0, Math.round((v / 200) * 100))) : 50),
     },
     {
@@ -973,7 +973,7 @@ export function extractRawPlayerStatForAxis(stat: ApiPlayerStat | null | undefin
 
   switch (axisKey) {
     case "wRC+":
-      return stat["wRC+"] ?? (stat.OPS ? Math.round((stat.OPS - 0.72) * 200 + 100) : 105);
+      return stat["wRC+"] !== undefined ? (typeof stat["wRC+"] === "number" ? Math.round(stat["wRC+"] * 10) / 10 : parseFloat(String(stat["wRC+"]))) : (stat.OPS ? Math.round(((stat.OPS - 0.72) * 200 + 100) * 10) / 10 : 105.0);
     case "ISO":
       return stat.ISO ?? (stat.OPS ? Math.max(0.05, Math.min(0.35, parseFloat((stat.OPS * 0.22).toFixed(3)))) : 0.165);
     case "BB/K":
@@ -1036,7 +1036,7 @@ export function normalizeRawToApiStat(r: DbRawPlayerRecord | null | undefined, d
   let wrc: number | undefined;
   if (rawWrc !== undefined && rawWrc !== null && rawWrc !== "" && rawWrc !== "-") {
     const n = typeof rawWrc === "number" ? rawWrc : parseFloat(String(rawWrc).trim());
-    if (!isNaN(n)) wrc = Math.round(n);
+    if (!isNaN(n)) wrc = Math.round(n * 10) / 10;
   }
 
   const war = extractWarFromObject(r);

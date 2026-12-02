@@ -8,7 +8,7 @@ export default function Sidebar() {
   const links = [
     { name: "에이전시 정보", path: "/", icon: LayoutDashboard },
     { name: "구단 분석", path: "/team", icon: Users },
-    { name: "구단 성향 역산", path: "/reverse-engineering", icon: SearchCode },
+    { name: "구단 선수 연봉 분석", path: "/reverse-engineering", icon: SearchCode },
     { name: "선수 리포트", path: "/player", icon: User },
     { name: "연봉 시뮬레이터", path: "/simulator", icon: Calculator },
   ];

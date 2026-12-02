@@ -4,7 +4,8 @@
  * https://script.google.com/macros/s/AKfycbzuv-TBMbIKSM0gUPrb3d99kG82BWvKTXrrdOyQhlYvWf1QKOG5dsNNC5xFM74c/exec
  */
 
-import { Player, PlayerStat, KBO_AGENCY_DB_METADATA } from "../data";
+import { Player, PlayerStat, KBO_AGENCY_DB_METADATA, KBO_HISTORICAL_SALARIES } from "../data";
+import kboRosterDbSnapshot from "./kboRosterDbSnapshot.json";
 
 // 환경변수(import.meta.env) 없이 직접 하드코딩된 구글 Apps Script Web App URL
 export const GAS_DB_URL = "https://script.google.com/macros/s/AKfycbzuv-TBMbIKSM0gUPrb3d99kG82BWvKTXrrdOyQhlYvWf1QKOG5dsNNC5xFM74c/exec";
@@ -69,6 +70,134 @@ export interface DbFetchResult {
   error?: string;
 }
 
+/**
+ * 10개 구단 머신러닝 가중치 데이터 모델 (Team_Weight_DB 시트 규격)
+ */
+export interface TeamMLWeight {
+  intercept: number;
+  w_war0: number;
+  w_war1: number;
+  w_war2: number;
+  w_sal0: number;
+  w_sal1: number;
+  w_sal2: number;
+  w_age: number;
+  w_service: number;
+  r2: number;
+  sampleSize: number;
+  prevRank: number;
+  incTolerance: number;
+  cutApplied: number;
+  W_주전헌신도?: number;
+  W_고액연봉자?: number;
+  W_반등국면?: number;
+  W_스텝업?: number;
+  기본급?: number;
+  W_직전연봉?: number;
+  W_최근WAR?: number;
+  W_과거WAR?: number;
+  W_과거WAR1?: number;
+  W_과거WAR2?: number;
+  W_log직전연봉?: number;
+  W_나이?: number;
+  W_연차?: number;
+  스몰샘플_페널티?: number;
+  표본부족_페널티?: number;
+  // 💡 투타 분리 및 스텝업(Breakout) 동적 고과 모델 속성
+  볼륨_적용_상한선?: number;
+  타자_절대WAR단가?: number;
+  투수_절대WAR단가?: number;
+  투수_선발_WAR단가?: number;
+  투수_불펜_WAR단가?: number;
+  볼륨_타석단가?: number;
+  볼륨_이닝단가?: number;
+  Track_A_상승수렴율?: number;
+  Track_A_하락수렴율?: number;
+  Track_B_일반상승수렴율?: number;
+  Track_B_스텝업수렴율?: number;
+  Track_B_하락수렴율?: number;
+  Track_A_최대상한선?: number;
+  Track_B_최대상한선?: number;
+  팀순위_프리미엄?: number;
+  고연봉자_최대가중삭감률?: number;
+  백업_볼륨보장_최대상한액?: number;
+  주전_동결방어_최소WAR?: number;
+  타자_스텝업_최소WAR?: number;
+  타자_스텝업_최소PA?: number;
+  투수_스텝업_최소WAR?: number;
+  투수_스텝업_최소IP?: number;
+  선발투수_스텝업_최소WAR?: number;
+  불펜투수_스텝업_최소WAR?: number;
+  선발투수_스텝업_최소IP?: number;
+  불펜투수_스텝업_최소IP?: number;
+
+  // 💡 포지션별 세분화 컬럼 (타자/포수/내야수/외야수)
+  타자_전체평균단가?: number;
+  포수_절대WAR단가?: number;
+  내야수_절대WAR단가?: number;
+  외야수_절대WAR단가?: number;
+  포수_스텝업_최소WAR?: number;
+  내야수_스텝업_최소WAR?: number;
+  외야수_스텝업_최소WAR?: number;
+  포수_스텝업_최소PA?: number;
+  내야수_스텝업_최소PA?: number;
+  외야수_스텝업_최소PA?: number;
+  // 💡 [추가] 포지션별 볼륨 단가 및 풀타임 기준 볼륨(PA/IP)
+  포수_볼륨_타석단가?: number;
+  내야수_볼륨_타석단가?: number;
+  외야수_볼륨_타석단가?: number;
+  선발_볼륨_이닝단가?: number;
+  불펜_볼륨_이닝단가?: number;
+  포수_풀타임_기준PA?: number;
+  내야수_풀타임_기준PA?: number;
+  외야수_풀타임_기준PA?: number;
+  선발투수_풀타임_기준IP?: number;
+  불펜투수_풀타임_기준IP?: number;
+
+  Track_B_절대WAR단가?: number;
+  Track_A_볼륨_타석단가?: number;
+  Track_A_볼륨_이닝단가?: number;
+  Track_B_상승수렴율?: number;
+
+  // 💡 절대 가치 기반 갭(Gap) 수렴 모델 속성 (하위 호환)
+  절대_WAR단가?: number;
+  상승_수렴율?: number;
+  하락_수렴율?: number;
+  최대_상한선?: number;
+  
+  삭감_방어율?: number;
+  WAR_단가?: number;
+  WAR단가_하위?: number;
+  WAR단가_중위?: number;
+  WAR단가_상위?: number;
+  삭감페널티_하위?: number;
+  삭감페널티_중위?: number;
+  삭감페널티_상위?: number;
+  볼륨가치_타석?: number;
+  볼륨가치_이닝?: number;
+  상한선_임계점?: number;
+  비주전_인상상한?: number;
+  무급WAR_기준선?: number;
+  기존연봉_보전율?: number;
+  Q30_기준액?: number;
+  Q70_기준액?: number;
+  고액_억제율?: number;
+  스텝업_가속도?: number;
+  티어1_경계선?: number;
+  티어2_경계선?: number;
+  인상단가_T1?: number;
+  인상단가_T2?: number;
+  인상단가_T3?: number;
+  삭감단가_T1?: number;
+  삭감단가_T2?: number;
+  삭감단가_T3?: number;
+  상한선_T1?: number;
+  상한선_T2?: number;
+  상한선_T3?: number;
+  타석당_단가?: number;
+  이닝당_단가?: number;
+}
+
 const ALL_KBO_TEAMS = [
   "LG 트윈스",
   "KT 위즈",
@@ -81,6 +210,285 @@ const ALL_KBO_TEAMS = [
   "한화 이글스",
   "키움 히어로즈"
 ];
+
+export const KBO_SHORT_TEAMS: Record<string, string> = {
+  "LG 트윈스": "LG",
+  "KT 위즈": "KT",
+  "SSG 랜더스": "SSG",
+  "NC 다이노스": "NC",
+  "두산 베어스": "두산",
+  "KIA 타이거즈": "KIA",
+  "삼성 라이온즈": "삼성",
+  "키움 히어로즈": "키움",
+  "한화 이글스": "한화",
+  "롯데 자이언츠": "롯데",
+};
+
+export const KBO_FULL_TEAMS: Record<string, string> = {
+  "LG": "LG 트윈스",
+  "KT": "KT 위즈",
+  "SSG": "SSG 랜더스",
+  "NC": "NC 다이노스",
+  "두산": "두산 베어스",
+  "KIA": "KIA 타이거즈",
+  "삼성": "삼성 라이온즈",
+  "키움": "키움 히어로즈",
+  "한화": "한화 이글스",
+  "롯데": "롯데 자이언츠",
+};
+
+/**
+ * KBO 구단명 정규화 헬퍼 (축약형, 풀네임, 이전 명칭 모두 지원)
+ */
+export function normalizeKboTeamName(name: string | undefined | null): string {
+  if (!name) return "";
+  const s = String(name).trim();
+  if (s.includes("LG") || s.includes("엘지")) return "LG";
+  if (s.includes("KT") || s.includes("케이티")) return "KT";
+  if (s.includes("SSG") || s.includes("랜더스") || s.includes("SK")) return "SSG";
+  if (s.includes("NC") || s.includes("엔씨") || s.includes("다이노스")) return "NC";
+  if (s.includes("두산") || s.includes("베어스") || s.includes("OB")) return "두산";
+  if (s.includes("KIA") || s.includes("기아") || s.includes("타이거즈") || s.includes("해태")) return "KIA";
+  if (s.includes("삼성") || s.includes("라이온즈")) return "삼성";
+  if (s.includes("키움") || s.includes("히어로즈") || s.includes("넥센")) return "키움";
+  if (s.includes("한화") || s.includes("이글스") || s.includes("빙그레")) return "한화";
+  if (s.includes("롯데") || s.includes("자이언츠")) return "롯데";
+  return s.replace(/(트윈스|위즈|랜더스|다이노스|베어스|타이거즈|라이온즈|히어로즈|이글스|자이언츠)/g, "").trim();
+}
+
+/**
+ * 구글 스프레드시트(Team_Weight_DB)에서 10개 구단 머신러닝 가중치 데이터 로드
+ */
+export async function fetchTeamWeightsFromDatabase(): Promise<Record<string, TeamMLWeight>> {
+  const timestamp = Date.now();
+  let rawList: any[] = [];
+  
+  const isBrowser = typeof window !== "undefined";
+  const proxyUrl = isBrowser ? `/api/db/proxy-gas?sheetName=Team_Weight_DB&t=${timestamp}` : `http://localhost:3000/api/db/proxy-gas?sheetName=Team_Weight_DB&t=${timestamp}`;
+  const directUrl = `${GAS_DB_URL}?sheetName=Team_Weight_DB&t=${timestamp}`;
+
+  const urls = [proxyUrl, directUrl];
+
+  for (const url of urls) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) {
+        const data = await res.json();
+        // 💡 승현님이 확인해주신 {"status":"success", "data": [...]} 구조 완벽 대응
+        if (data?.status === "success" && Array.isArray(data?.data)) {
+          rawList = data.data;
+          break;
+        } else if (Array.isArray(data)) {
+          rawList = data;
+          break;
+        }
+      }
+    } catch (e) {
+      console.warn(`[Team_Weight_DB] URL 통신 실패: ${url}`);
+    }
+  }
+
+  const result: Record<string, TeamMLWeight> = {};
+
+  if (rawList.length > 0) {
+    for (const row of rawList) {
+      const teamName = row["team"] || row["선수명"] || row["구단"];
+      if (!teamName) continue;
+
+      const cleanTeam = String(teamName).trim();
+      const normTeam = normalizeKboTeamName(cleanTeam);
+      const shortTeam = cleanTeam.split(" ")[0];
+
+      const interceptVal = Number(row["기본급(Intercept)"]) || Number(row["기본급"]) || Number(row["intercept"]) || 0;
+      const wWar0Val = Number(row["W_최근WAR"]) || Number(row["최근WAR"]) || Number(row["w_war0"]) || 0;
+      const wWar1Val = Number(row["W_과거WAR"]) || Number(row["과거WAR"]) || Number(row["W_과거WAR1"]) || Number(row["w_war1"]) || 0;
+      const wWar2Val = Number(row["W_과거WAR2"]) || Number(row["w_war2"]) || 0;
+      const wLogSalVal = Number(row["W_직전연봉"]) || Number(row["직전연봉"]) || Number(row["W_log직전연봉"]) || Number(row["w_sal0"]) || 0;
+      const wAgeVal = Number(row["W_나이"]) || Number(row["나이"]) || Number(row["w_age"]) || 0;
+      const wServiceVal = Number(row["W_연차"]) || Number(row["연차"]) || Number(row["w_service"]) || 0;
+      const smallSamplePenalty = row["스몰샘플_페널티"] !== undefined ? Number(row["스몰샘플_페널티"]) : (row["스몰샘플페널티"] !== undefined ? Number(row["스몰샘플페널티"]) : (row["표본부족_페널티"] !== undefined ? Number(row["표본부족_페널티"]) : 0.85));
+      const highEarnerRestraint = row["고액_억제율"] !== undefined ? Number(row["고액_억제율"]) : (row["고액억제율"] !== undefined ? Number(row["고액억제율"]) : 0.90);
+      const stepUpAccel = row["스텝업_가속도"] !== undefined ? Number(row["스텝업_가속도"]) : (row["스텝업가속도"] !== undefined ? Number(row["스텝업가속도"]) : 1.25);
+
+      const weightObj: TeamMLWeight = {
+        intercept: interceptVal,
+        기본급: interceptVal,
+        w_war0: wWar0Val,
+        W_최근WAR: wWar0Val,
+        w_war1: wWar1Val,
+        W_과거WAR: wWar1Val,
+        W_과거WAR1: wWar1Val,
+        w_war2: wWar2Val,
+        W_과거WAR2: wWar2Val,
+        w_sal0: wLogSalVal,
+        W_직전연봉: wLogSalVal,
+        W_log직전연봉: wLogSalVal,
+        w_sal1: Number(row["W_과거연봉1"]) || 0,
+        w_sal2: Number(row["W_과거연봉2"]) || 0,
+        w_age: wAgeVal,
+        W_나이: wAgeVal,
+        w_service: wServiceVal,
+        W_연차: wServiceVal,
+        r2: Number(row["설명력(R2)"]) || 0,
+        sampleSize: Number(row["표본수"]) || 0,
+        prevRank: Number(row["전년도_순위"]) || 0,
+        incTolerance: Number(row["인상_관대도"]) || 1.05,
+        cutApplied: Number(row["삭감_적용률"]) || 0.85,
+        W_주전헌신도: row["W_주전헌신도"] !== undefined ? Number(row["W_주전헌신도"]) : (row["주전헌신도"] !== undefined ? Number(row["주전헌신도"]) : undefined),
+        W_고액연봉자: row["W_고액연봉자"] !== undefined ? Number(row["W_고액연봉자"]) : (row["고액연봉자"] !== undefined ? Number(row["고액연봉자"]) : undefined),
+        W_반등국면: row["W_반등국면"] !== undefined ? Number(row["W_반등국면"]) : (row["반등국면"] !== undefined ? Number(row["반등국면"]) : undefined),
+        W_스텝업: row["W_스텝업"] !== undefined ? Number(row["W_스텝업"]) : (row["스텝업"] !== undefined ? Number(row["스텝업"]) : undefined),
+        // 💡 투타 분리 및 스텝업(Breakout) 동적 고과 모델 속성
+        볼륨_적용_상한선: row["볼륨_적용_상한선"] !== undefined ? Number(row["볼륨_적용_상한선"]) : (row["볼륨적용상한선"] !== undefined ? Number(row["볼륨적용상한선"]) : 8000),
+        타자_절대WAR단가: row["타자_절대WAR단가"] !== undefined ? Number(row["타자_절대WAR단가"]) : (row["타자절대WAR단가"] !== undefined ? Number(row["타자절대WAR단가"]) : (row["Track_B_절대WAR단가"] !== undefined ? Number(row["Track_B_절대WAR단가"]) : 8000)),
+        투수_절대WAR단가: row["투수_절대WAR단가"] !== undefined ? Number(row["투수_절대WAR단가"]) : (row["투수절대WAR단가"] !== undefined ? Number(row["투수절대WAR단가"]) : (row["Track_B_절대WAR단가"] !== undefined ? Number(row["Track_B_절대WAR단가"]) : 10000)),
+        투수_선발_WAR단가: row["투수_선발_WAR단가"] !== undefined ? Number(row["투수_선발_WAR단가"]) : (row["투수선발WAR단가"] !== undefined ? Number(row["투수선발WAR단가"]) : (row["투수_절대WAR단가"] !== undefined ? Number(row["투수_절대WAR단가"]) : 12000)),
+        투수_불펜_WAR단가: row["투수_불펜_WAR단가"] !== undefined ? Number(row["투수_불펜_WAR단가"]) : (row["투수불펜WAR단가"] !== undefined ? Number(row["투수불펜WAR단가"]) : (row["투수_절대WAR단가"] !== undefined ? Number(row["투수_절대WAR단가"]) : 9000)),
+        볼륨_타석단가: row["볼륨_타석단가"] !== undefined ? Number(row["볼륨_타석단가"]) : (row["볼륨타석단가"] !== undefined ? Number(row["볼륨타석단가"]) : (row["Track_A_볼륨_타석단가"] !== undefined ? Number(row["Track_A_볼륨_타석단가"]) : (row["타석당_단가"] !== undefined ? Number(row["타석당_단가"]) : 35))),
+        볼륨_이닝단가: row["볼륨_이닝단가"] !== undefined ? Number(row["볼륨_이닝단가"]) : (row["볼륨이닝단가"] !== undefined ? Number(row["볼륨이닝단가"]) : (row["Track_A_볼륨_이닝단가"] !== undefined ? Number(row["Track_A_볼륨_이닝단가"]) : (row["이닝당_단가"] !== undefined ? Number(row["이닝당_단가"]) : 50))),
+        Track_A_상승수렴율: row["Track_A_상승수렴율"] !== undefined ? Number(row["Track_A_상승수렴율"]) : (row["TrackA상승수렴율"] !== undefined ? Number(row["TrackA상승수렴율"]) : 0.5),
+        Track_A_하락수렴율: row["Track_A_하락수렴율"] !== undefined ? Number(row["Track_A_하락수렴율"]) : (row["TrackA하락수렴율"] !== undefined ? Number(row["TrackA하락수렴율"]) : 0.15),
+        Track_B_일반상승수렴율: row["Track_B_일반상승수렴율"] !== undefined ? Number(row["Track_B_일반상승수렴율"]) : (row["TrackB일반상승수렴율"] !== undefined ? Number(row["TrackB일반상승수렴율"]) : (row["Track_B_상승수렴율"] !== undefined ? Number(row["Track_B_상승수렴율"]) : 0.5)),
+        Track_B_스텝업수렴율: row["Track_B_스텝업수렴율"] !== undefined ? Number(row["Track_B_스텝업수렴율"]) : (row["TrackB스텝업수렴율"] !== undefined ? Number(row["TrackB스텝업수렴율"]) : (row["Track_B_상승수렴율"] !== undefined ? Number(row["Track_B_상승수렴율"]) : 0.8)),
+        Track_B_하락수렴율: row["Track_B_하락수렴율"] !== undefined ? Number(row["Track_B_하락수렴율"]) : (row["TrackB하락수렴율"] !== undefined ? Number(row["TrackB하락수렴율"]) : 0.18),
+        Track_A_최대상한선: row["Track_A_최대상한선"] !== undefined ? Number(row["Track_A_최대상한선"]) : (row["TrackA최대상한선"] !== undefined ? Number(row["TrackA최대상한선"]) : 2.5),
+        Track_B_최대상한선: row["Track_B_최대상한선"] !== undefined ? Number(row["Track_B_최대상한선"]) : (row["TrackB최대상한선"] !== undefined ? Number(row["TrackB최대상한선"]) : 1.8),
+        팀순위_프리미엄: row["팀순위_프리미엄"] !== undefined ? Number(row["팀순위_프리미엄"]) : (row["팀순위프리미엄"] !== undefined ? Number(row["팀순위프리미엄"]) : (row["순위프리미엄"] !== undefined ? Number(row["순위프리미엄"]) : 1.0)),
+        고연봉자_최대가중삭감률: row["고연봉자_최대가중삭감률"] !== undefined ? Number(row["고연봉자_최대가중삭감률"]) : (row["고연봉자최대가중삭감률"] !== undefined ? Number(row["고연봉자최대가중삭감률"]) : undefined),
+        백업_볼륨보장_최대상한액: row["백업_볼륨보장_최대상한액"] !== undefined ? Number(row["백업_볼륨보장_최대상한액"]) : (row["백업볼륨보장최대상한액"] !== undefined ? Number(row["백업볼륨보장최대상한액"]) : undefined),
+        주전_동결방어_최소WAR: row["주전_동결방어_최소WAR"] !== undefined ? Number(row["주전_동결방어_최소WAR"]) : (row["주전동결방어최소WAR"] !== undefined ? Number(row["주전동결방어최소WAR"]) : undefined),
+        타자_스텝업_최소WAR: row["타자_스텝업_최소WAR"] !== undefined ? Number(row["타자_스텝업_최소WAR"]) : (row["타자스텝업최소WAR"] !== undefined ? Number(row["타자스텝업최소WAR"]) : undefined),
+        타자_스텝업_최소PA: row["타자_스텝업_최소PA"] !== undefined ? Number(row["타자_스텝업_최소PA"]) : (row["타자스텝업최소PA"] !== undefined ? Number(row["타자스텝업최소PA"]) : undefined),
+        투수_스텝업_최소WAR: row["투수_스텝업_최소WAR"] !== undefined ? Number(row["투수_스텝업_최소WAR"]) : (row["투수스텝업최소WAR"] !== undefined ? Number(row["투수스텝업최소WAR"]) : undefined),
+        투수_스텝업_최소IP: row["투수_스텝업_최소IP"] !== undefined ? Number(row["투수_스텝업_최소IP"]) : (row["투수스텝업최소IP"] !== undefined ? Number(row["투수스텝업최소IP"]) : undefined),
+        선발투수_스텝업_최소WAR: row["선발투수_스텝업_최소WAR"] !== undefined ? Number(row["선발투수_스텝업_최소WAR"]) : (row["선발투수스텝업최소WAR"] !== undefined ? Number(row["선발투수스텝업최소WAR"]) : undefined),
+        불펜투수_스텝업_최소WAR: row["불펜투수_스텝업_최소WAR"] !== undefined ? Number(row["불펜투수_스텝업_최소WAR"]) : (row["불펜투수스텝업최소WAR"] !== undefined ? Number(row["불펜투수스텝업최소WAR"]) : undefined),
+        선발투수_스텝업_최소IP: row["선발투수_스텝업_최소IP"] !== undefined ? Number(row["선발투수_스텝업_최소IP"]) : (row["선발투수스텝업최소IP"] !== undefined ? Number(row["선발투수스텝업최소IP"]) : undefined),
+        불펜투수_스텝업_최소IP: row["불펜투수_스텝업_최소IP"] !== undefined ? Number(row["불펜투수_스텝업_최소IP"]) : (row["불펜투수스텝업최소IP"] !== undefined ? Number(row["불펜투수스텝업최소IP"]) : undefined),
+
+        // 💡 포지션별 세분화 컬럼 (타자/포수/내야수/외야수)
+        타자_전체평균단가: row["타자_전체평균단가"] !== undefined ? Number(row["타자_전체평균단가"]) : (row["타자전체평균단가"] !== undefined ? Number(row["타자전체평균단가"]) : (row["타자_절대WAR단가"] !== undefined ? Number(row["타자_절대WAR단가"]) : undefined)),
+        포수_절대WAR단가: row["포수_절대WAR단가"] !== undefined ? Number(row["포수_절대WAR단가"]) : (row["포수절대WAR단가"] !== undefined ? Number(row["포수절대WAR단가"]) : undefined),
+        내야수_절대WAR단가: row["내야수_절대WAR단가"] !== undefined ? Number(row["내야수_절대WAR단가"]) : (row["내야수절대WAR단가"] !== undefined ? Number(row["내야수절대WAR단가"]) : undefined),
+        외야수_절대WAR단가: row["외야수_절대WAR단가"] !== undefined ? Number(row["외야수_절대WAR단가"]) : (row["외야수절대WAR단가"] !== undefined ? Number(row["외야수절대WAR단가"]) : undefined),
+        포수_스텝업_최소WAR: row["포수_스텝업_최소WAR"] !== undefined ? Number(row["포수_스텝업_최소WAR"]) : (row["포수스텝업최소WAR"] !== undefined ? Number(row["포수스텝업최소WAR"]) : undefined),
+        내야수_스텝업_최소WAR: row["내야수_스텝업_최소WAR"] !== undefined ? Number(row["내야수_스텝업_최소WAR"]) : (row["내야수스텝업최소WAR"] !== undefined ? Number(row["내야수스텝업최소WAR"]) : undefined),
+        외야수_스텝업_최소WAR: row["외야수_스텝업_최소WAR"] !== undefined ? Number(row["외야수_스텝업_최소WAR"]) : (row["외야수스텝업최소WAR"] !== undefined ? Number(row["외야수스텝업최소WAR"]) : undefined),
+        포수_스텝업_최소PA: row["포수_스텝업_최소PA"] !== undefined ? Number(row["포수_스텝업_최소PA"]) : (row["포수스텝업최소PA"] !== undefined ? Number(row["포수스텝업최소PA"]) : undefined),
+        내야수_스텝업_최소PA: row["내야수_스텝업_최소PA"] !== undefined ? Number(row["내야수_스텝업_최소PA"]) : (row["내야수스텝업최소PA"] !== undefined ? Number(row["내야수스텝업최소PA"]) : undefined),
+        외야수_스텝업_최소PA: row["외야수_스텝업_최소PA"] !== undefined ? Number(row["외야수_스텝업_최소PA"]) : (row["외야수스텝업최소PA"] !== undefined ? Number(row["외야수스텝업최소PA"]) : undefined),
+        포수_볼륨_타석단가: row["포수_볼륨_타석단가"] !== undefined ? Number(row["포수_볼륨_타석단가"]) : undefined,
+        내야수_볼륨_타석단가: row["내야수_볼륨_타석단가"] !== undefined ? Number(row["내야수_볼륨_타석단가"]) : undefined,
+        외야수_볼륨_타석단가: row["외야수_볼륨_타석단가"] !== undefined ? Number(row["외야수_볼륨_타석단가"]) : undefined,
+        선발_볼륨_이닝단가: row["선발_볼륨_이닝단가"] !== undefined ? Number(row["선발_볼륨_이닝단가"]) : undefined,
+        불펜_볼륨_이닝단가: row["불펜_볼륨_이닝단가"] !== undefined ? Number(row["불펜_볼륨_이닝단가"]) : undefined,
+        포수_풀타임_기준PA: row["포수_풀타임_기준PA"] !== undefined ? Number(row["포수_풀타임_기준PA"]) : undefined,
+        내야수_풀타임_기준PA: row["내야수_풀타임_기준PA"] !== undefined ? Number(row["내야수_풀타임_기준PA"]) : undefined,
+        외야수_풀타임_기준PA: row["외야수_풀타임_기준PA"] !== undefined ? Number(row["외야수_풀타임_기준PA"]) : undefined,
+        선발투수_풀타임_기준IP: row["선발투수_풀타임_기준IP"] !== undefined ? Number(row["선발투수_풀타임_기준IP"]) : undefined,
+        불펜투수_풀타임_기준IP: row["불펜투수_풀타임_기준IP"] !== undefined ? Number(row["불펜투수_풀타임_기준IP"]) : undefined,
+
+        Track_B_절대WAR단가: row["Track_B_절대WAR단가"] !== undefined ? Number(row["Track_B_절대WAR단가"]) : (row["TrackB절대WAR단가"] !== undefined ? Number(row["TrackB절대WAR단가"]) : (row["타자_절대WAR단가"] !== undefined ? Number(row["타자_절대WAR단가"]) : 8000)),
+        Track_A_볼륨_타석단가: row["Track_A_볼륨_타석단가"] !== undefined ? Number(row["Track_A_볼륨_타석단가"]) : (row["TrackA볼륨타석단가"] !== undefined ? Number(row["TrackA볼륨타석단가"]) : (row["볼륨_타석단가"] !== undefined ? Number(row["볼륨_타석단가"]) : 35)),
+        Track_A_볼륨_이닝단가: row["Track_A_볼륨_이닝단가"] !== undefined ? Number(row["Track_A_볼륨_이닝단가"]) : (row["TrackA볼륨이닝단가"] !== undefined ? Number(row["TrackA볼륨이닝단가"]) : (row["볼륨_이닝단가"] !== undefined ? Number(row["볼륨_이닝단가"]) : 50)),
+        Track_B_상승수렴율: row["Track_B_상승수렴율"] !== undefined ? Number(row["Track_B_상승수렴율"]) : (row["TrackB상승수렴율"] !== undefined ? Number(row["TrackB상승수렴율"]) : (row["Track_B_일반상승수렴율"] !== undefined ? Number(row["Track_B_일반상승수렴율"]) : 0.5)),
+
+        // 💡 절대 가치 기반 갭(Gap) 수렴 모델 속성 (하위 호환)
+        절대_WAR단가: row["절대_WAR단가"] !== undefined ? Number(row["절대_WAR단가"]) : (row["절대WAR단가"] !== undefined ? Number(row["절대WAR단가"]) : (row["WAR_단가"] !== undefined ? Number(row["WAR_단가"]) : 8000)),
+        상승_수렴율: row["상승_수렴율"] !== undefined ? Number(row["상승_수렴율"]) : (row["상승수렴율"] !== undefined ? Number(row["상승수렴율"]) : 1.0),
+        하락_수렴율: row["하락_수렴율"] !== undefined ? Number(row["하락_수렴율"]) : (row["하락수렴율"] !== undefined ? Number(row["하락수렴율"]) : 0.15),
+        최대_상한선: row["최대_상한선"] !== undefined ? Number(row["최대_상한선"]) : (row["최대상한선"] !== undefined ? Number(row["최대상한선"]) : 2.2),
+
+        WAR_단가: row["WAR_단가"] !== undefined ? Number(row["WAR_단가"]) : (row["WAR단가"] !== undefined ? Number(row["WAR단가"]) : (row["단가"] !== undefined ? Number(row["단가"]) : 2500)),
+        WAR단가_하위: row["WAR단가_하위"] !== undefined ? Number(row["WAR단가_하위"]) : (row["WAR단가하위"] !== undefined ? Number(row["WAR단가하위"]) : 3000),
+        WAR단가_중위: row["WAR단가_중위"] !== undefined ? Number(row["WAR단가_중위"]) : (row["WAR단가중위"] !== undefined ? Number(row["WAR단가중위"]) : (row["WAR_단가"] !== undefined ? Number(row["WAR_단가"]) : 4000)),
+        WAR단가_상위: row["WAR단가_상위"] !== undefined ? Number(row["WAR단가_상위"]) : (row["WAR단가상위"] !== undefined ? Number(row["WAR단가상위"]) : 3500),
+        삭감페널티_하위: row["삭감페널티_하위"] !== undefined ? Number(row["삭감페널티_하위"]) : (row["삭감페널티하위"] !== undefined ? Number(row["삭감페널티하위"]) : 0),
+        삭감페널티_중위: row["삭감페널티_중위"] !== undefined ? Number(row["삭감페널티_중위"]) : (row["삭감페널티중위"] !== undefined ? Number(row["삭감페널티중위"]) : 0.1),
+        삭감페널티_상위: row["삭감페널티_상위"] !== undefined ? Number(row["삭감페널티_상위"]) : (row["삭감페널티상위"] !== undefined ? Number(row["삭감페널티상위"]) : 0.4),
+        볼륨가치_타석: row["볼륨가치_타석"] !== undefined ? Number(row["볼륨가치_타석"]) : (row["볼륨가치타석"] !== undefined ? Number(row["볼륨가치타석"]) : 400),
+        볼륨가치_이닝: row["볼륨가치_이닝"] !== undefined ? Number(row["볼륨가치_이닝"]) : (row["볼륨가치이닝"] !== undefined ? Number(row["볼륨가치이닝"]) : 100),
+        상한선_임계점: row["상한선_임계점"] !== undefined ? Number(row["상한선_임계점"]) : (row["상한선임계점"] !== undefined ? Number(row["상한선임계점"]) : 8000),
+        비주전_인상상한: row["비주전_인상상한"] !== undefined ? Number(row["비주전_인상상한"]) : (row["비주전인상상한"] !== undefined ? Number(row["비주전인상상한"]) : 2.3),
+        무급WAR_기준선: row["무급WAR_기준선"] !== undefined ? Number(row["무급WAR_기준선"]) : (row["무급WAR기준선"] !== undefined ? Number(row["무급WAR기준선"]) : 0.1),
+        기존연봉_보전율: row["기존연봉_보전율"] !== undefined ? Number(row["기존연봉_보전율"]) : (row["기존연봉보전율"] !== undefined ? Number(row["기존연봉보전율"]) : (row["연봉보전율"] !== undefined ? Number(row["연봉보전율"]) : 1.05)),
+        Q30_기준액: row["Q30_기준액"] !== undefined ? Number(row["Q30_기준액"]) : (row["Q30기준액"] !== undefined ? Number(row["Q30기준액"]) : (row["Q30"] !== undefined ? Number(row["Q30"]) : 5000)),
+        Q70_기준액: row["Q70_기준액"] !== undefined ? Number(row["Q70_기준액"]) : (row["Q70기준액"] !== undefined ? Number(row["Q70기준액"]) : (row["Q70"] !== undefined ? Number(row["Q70"]) : 14000)),
+        티어1_경계선: row["티어1_경계선"] !== undefined ? Number(row["티어1_경계선"]) : (row["티어1경계선"] !== undefined ? Number(row["티어1경계선"]) : (row["Q30_기준액"] !== undefined ? Number(row["Q30_기준액"]) : 4500)),
+        티어2_경계선: row["티어2_경계선"] !== undefined ? Number(row["티어2_경계선"]) : (row["티어2경계선"] !== undefined ? Number(row["티어2경계선"]) : (row["Q70_기준액"] !== undefined ? Number(row["Q70_기준액"]) : 9000)),
+        인상단가_T1: row["인상단가_T1"] !== undefined ? Number(row["인상단가_T1"]) : (row["인상단가T1"] !== undefined ? Number(row["인상단가T1"]) : (row["WAR단가_하위"] !== undefined ? Number(row["WAR단가_하위"]) : 2000)),
+        인상단가_T2: row["인상단가_T2"] !== undefined ? Number(row["인상단가_T2"]) : (row["인상단가T2"] !== undefined ? Number(row["인상단가T2"]) : (row["WAR단가_중위"] !== undefined ? Number(row["WAR단가_중위"]) : 3000)),
+        인상단가_T3: row["인상단가_T3"] !== undefined ? Number(row["인상단가_T3"]) : (row["인상단가T3"] !== undefined ? Number(row["인상단가T3"]) : (row["WAR단가_상위"] !== undefined ? Number(row["WAR단가_상위"]) : 4000)),
+        삭감단가_T1: row["삭감단가_T1"] !== undefined ? Number(row["삭감단가_T1"]) : (row["삭감단가T1"] !== undefined ? Number(row["삭감단가T1"]) : 0),
+        삭감단가_T2: row["삭감단가_T2"] !== undefined ? Number(row["삭감단가_T2"]) : (row["삭감단가T2"] !== undefined ? Number(row["삭감단가T2"]) : 1500),
+        삭감단가_T3: row["삭감단가_T3"] !== undefined ? Number(row["삭감단가_T3"]) : (row["삭감단가T3"] !== undefined ? Number(row["삭감단가T3"]) : 3500),
+        상한선_T1: row["상한선_T1"] !== undefined ? Number(row["상한선_T1"]) : (row["상한선T1"] !== undefined ? Number(row["상한선T1"]) : 1.5),
+        상한선_T2: row["상한선_T2"] !== undefined ? Number(row["상한선_T2"]) : (row["상한선T2"] !== undefined ? Number(row["상한선T2"]) : 1.3),
+        상한선_T3: row["상한선_T3"] !== undefined ? Number(row["상한선_T3"]) : (row["상한선T3"] !== undefined ? Number(row["상한선T3"]) : 1.1),
+        타석당_단가: row["타석당_단가"] !== undefined ? Number(row["타석당_단가"]) : (row["타석당단가"] !== undefined ? Number(row["타석당단가"]) : 15),
+        이닝당_단가: row["이닝당_단가"] !== undefined ? Number(row["이닝당_단가"]) : (row["이닝당단가"] !== undefined ? Number(row["이닝당단가"]) : 50),
+        스몰샘플_페널티: smallSamplePenalty,
+        표본부족_페널티: smallSamplePenalty,
+        고액_억제율: highEarnerRestraint,
+        스텝업_가속도: stepUpAccel,
+        삭감_방어율: row["삭감_방어율"] !== undefined ? Number(row["삭감_방어율"]) : (row["삭감방어율"] !== undefined ? Number(row["삭감방어율"]) : 0.40)
+      };
+
+      if (normTeam) result[normTeam] = weightObj;
+      result[cleanTeam] = weightObj;
+      result[shortTeam] = weightObj;
+    }
+  }
+
+  return result;
+}
+
+/**
+ * DB 레코드에서 선수의 2026년 기준 실제 소속 구단 정확히 추출
+ * 1) history 배열 내 2026년 시즌 항목 우선 확인
+ * 2) 루트 레코드의 연도가 2026년인 경우
+ * 3) history 배열의 가장 최신 연도 기준
+ * 4) 기본 루트 구단 정보
+ */
+export function extractPlayer2026Team(r: any): string {
+  if (!r) return "";
+
+  // 1. history 배열 내 2026년 구단 우선 확인
+  if (Array.isArray(r.history) && r.history.length > 0) {
+    const h26 = r.history.find((h: any) => String(h.연도 || h.year) === "2026");
+    if (h26) {
+      const t = h26["구단"] || h26["팀명"] || h26["구단명"] || h26.team;
+      if (t) return normalizeKboTeamName(t);
+    }
+  }
+
+  // 2. 루트 레코드의 연도가 2026년인 경우
+  const rootYear = String(r["연도"] || r.year || "");
+  if (rootYear === "2026") {
+    const t = r["구단"] || r["팀명"] || r["구단명"] || r.team;
+    if (t) return normalizeKboTeamName(t);
+  }
+
+  // 3. history 배열의 최신 연도 기준
+  if (Array.isArray(r.history) && r.history.length > 0) {
+    const sorted = [...r.history].sort((a: any, b: any) => (Number(b.연도 || b.year) || 0) - (Number(a.연도 || a.year) || 0));
+    if (sorted[0]) {
+      const t = sorted[0]["구단"] || sorted[0]["팀명"] || sorted[0]["구단명"] || sorted[0].team;
+      if (t) return normalizeKboTeamName(t);
+    }
+  }
+
+  // 4. 기본 루트 구단 정보
+  const defTeam = r["구단"] || r["팀명"] || r["구단명"] || r.team;
+  if (defTeam) {
+    return normalizeKboTeamName(defTeam);
+  }
+
+  return "";
+}
+
+// 구단간 이적 선수 데이터 공유를 위한 2026년 선수 풀 (예: 키움 조회 시 발견된 26년 NC 소속 김휘집, 26년 삼성 소속 후라도)
+const crossTeamPlayerPool: Map<string, Map<string, DbTeamPlayer>> = new Map();
 
 /**
  * 구글 시트 헤더의 보이지 않는 공백, 대소문자, 언더스코어 차이를 유연하게 매칭하여 값을 추출하는 Fuzzy Matching 헬퍼 함수
@@ -370,6 +778,17 @@ function extractRecordsFromResponse(j: any, trimmedName: string, targetTeam?: st
   let resolvedTeam: string | undefined = targetTeam;
   let resolvedPosition: string | undefined;
 
+  // 💡 루트 객체에서 선수의 고유 숫자형 playerId 우선 추출
+  const extractValidPid = (obj: any): string | undefined => {
+    if (!obj || typeof obj !== "object") return undefined;
+    const raw = getValue(obj, ["playerId", "player_id", "playerid", "선수ID", "id", "ID"]);
+    if (raw === undefined || raw === null) return undefined;
+    const clean = String(raw).trim().replace(/\.0$/, "");
+    return /^\d+$/.test(clean) ? clean : undefined;
+  };
+
+  let rootPlayerId: string | undefined = extractValidPid(j);
+
   const processItem = (item: any) => {
     if (!item || typeof item !== "object") return;
     const name = (item.선수명 || item.이름 || item.name || "").trim();
@@ -379,6 +798,11 @@ function extractRecordsFromResponse(j: any, trimmedName: string, targetTeam?: st
       return;
     }
 
+    const itemPid = extractValidPid(item) || rootPlayerId;
+    if (itemPid && !rootPlayerId) {
+      rootPlayerId = itemPid;
+    }
+
     if (item.팀 || item.구단 || item.소속 || item.team) {
       resolvedTeam = item.팀 || item.구단 || item.소속 || item.team;
     }
@@ -386,12 +810,14 @@ function extractRecordsFromResponse(j: any, trimmedName: string, targetTeam?: st
       resolvedPosition = item.포지션 || item.position;
     }
 
-    // 1. 객체 내부에 `history` 배열이 존재하는 경우 순회하여 연도별 기록 추출
+    // 1. 객체 내부에 `history` 배열이 존재하는 경우 순회하여 연도별 기록 추출 (상위 playerId 강제 주입)
     if (Array.isArray(item.history)) {
       item.history.forEach((h: any) => {
         if (h && typeof h === "object") {
+          const hPid = extractValidPid(h) || itemPid;
           records.push({
             ...h,
+            ...(hPid ? { playerId: hPid } : {}),
             선수명: h.선수명 || h.이름 || h.name || name || trimmedName,
             팀: h.팀 || h.구단 || h.team || resolvedTeam,
             포지션: h.포지션 || h.position || resolvedPosition,
@@ -403,13 +829,14 @@ function extractRecordsFromResponse(j: any, trimmedName: string, targetTeam?: st
       });
     }
 
-    // 2. 객체 자체에 연도 또는 스탯 정보가 포함된 경우 레코드로 추가
+    // 2. 객체 자체에 연도, 스탯 정보, 또는 playerId가 포함된 경우 레코드로 추가
     const warVal = extractWarFromObject(item);
     const eraVal = extractEraFromObject(item);
     const whipVal = extractWhipFromObject(item);
     const wlsVal = extractWlsFromObject(item);
     const hasYear = item.연도 !== undefined || item.시즌 !== undefined || item.year !== undefined || item.Year !== undefined;
     const hasStat =
+      Boolean(itemPid) ||
       item["CS%"] !== undefined ||
       item["도루저지율"] !== undefined ||
       item.OPS !== undefined ||
@@ -441,6 +868,7 @@ function extractRecordsFromResponse(j: any, trimmedName: string, targetTeam?: st
     if (hasYear || hasStat) {
       records.push({
         ...item,
+        ...(itemPid ? { playerId: itemPid } : {}),
         선수명: name || trimmedName,
         팀: resolvedTeam,
         포지션: resolvedPosition,
@@ -463,12 +891,13 @@ function extractRecordsFromResponse(j: any, trimmedName: string, targetTeam?: st
   } else if (Array.isArray(j)) {
     j.forEach(processItem);
   } else if (j && typeof j === "object") {
-    // 만약 루트에 history가 있는 경우
     if (Array.isArray(j.history)) {
       j.history.forEach((h: any) => {
         if (h && typeof h === "object") {
+          const hPid = extractValidPid(h) || rootPlayerId;
           records.push({
             ...h,
+            ...(hPid ? { playerId: hPid } : {}),
             선수명: h.선수명 || h.이름 || h.name || j.선수명 || j.이름 || j.name || trimmedName,
             팀: h.팀 || h.구단 || j.팀 || j.구단 || targetTeam,
             포지션: h.포지션 || j.포지션 || resolvedPosition,
@@ -715,6 +1144,8 @@ export function convertDbToPlayer(
   // 3개년 스탯 조립 (해당 연도 값이 없으면 0 반환)
   const stats: PlayerStat[] = [];
   
+  const dbSalHist = getPlayerSalaryHistoryFromDbSync(name, team).salaries;
+
   [2024, 2025, 2026].forEach((year) => {
     const raw = (year === 2024 ? dbResult.stat2024 : year === 2025 ? dbResult.stat2025 : dbResult.stat2026);
     if (raw) {
@@ -723,7 +1154,12 @@ export function convertDbToPlayer(
       const yHr = parsePlayerHr(raw.홈런 ?? raw.HR ?? raw.hr ?? raw.Hr) ?? 0;
       const parsedYWar = parsePlayerWar(raw["핵심 스탯(WAR)"] !== undefined ? raw["핵심 스탯(WAR)"] : (raw["최근 WAR"] ?? raw.WAR ?? raw.war));
       const yWar = (year === 2026 && effectiveLatestWar !== 0) ? effectiveLatestWar : parsedYWar;
-      const ySalary = parsePlayerSalary(raw["현재 연봉"] ?? raw["현재연봉"] ?? raw.연봉 ?? raw.salary);
+      // 💡 Profile_DB(2026) 및 Roster_History_DB(26년 이전) 연봉 최우선 반영
+      let ySalary = dbSalHist[year] || (
+        year === 2026
+          ? parsePlayerSalary(raw["현재 연봉"] ?? raw["현재연봉"] ?? raw.연봉 ?? raw.salary)
+          : parsePlayerSalary(raw.연봉 ?? raw.salary)
+      );
       const yEra = extractEraFromObject(raw) ?? (year === 2026 ? latestEra : undefined);
       const yWhip = extractWhipFromObject(raw) ?? (year === 2026 ? latestWhip : undefined);
       const yWls = extractWlsFromObject(raw) ?? (year === 2026 ? latestWls : undefined);
@@ -791,8 +1227,18 @@ export function convertDbToPlayer(
       ? String(rawAgentValue).trim()
       : "미정";
 
-  return {
-    id: fallbackBase?.id || `db_player_${Date.now()}`,
+  // 💡 DB 레코드에서 선수의 고유 playerId(예: 55996, 65056)를 찾아 보존
+  const recWithPid = dbResult.records.find((r) => getValue(r, ["playerId", "player_id", "선수ID", "id", "ID"]) !== undefined);
+  const rawPid = recWithPid
+    ? getValue(recWithPid, ["playerId", "player_id", "선수ID", "id", "ID"])
+    : ((fallbackBase as any)?.playerId ?? fallbackBase?.id);
+  const cleanPid = rawPid !== undefined && rawPid !== null
+    ? String(rawPid).trim().replace(/\.0$/, "")
+    : "";
+  const validPlayerId = /^\d+$/.test(cleanPid) ? cleanPid : ((fallbackBase as any)?.playerId || undefined);
+
+  const playerResult: Player = {
+    id: validPlayerId || fallbackBase?.id || `db_player_${Date.now()}`,
     name,
     team,
     position,
@@ -804,6 +1250,10 @@ export function convertDbToPlayer(
     agent: resolvedAgent,
     stats: stats.length > 0 ? stats : (fallbackBase?.stats || [])
   };
+  if (validPlayerId) {
+    (playerResult as any).playerId = validPlayerId;
+  }
+  return playerResult;
 }
 
 export interface DbTeamPlayer {
@@ -813,13 +1263,103 @@ export interface DbTeamPlayer {
   age: number | string;
   position: string;
   war: number;
+  war2025?: number;
   salary: number;
   draftYear: number | string;
   draftYearDisplay?: string;
+  draftRank?: string;
   serviceTime: string;
   team: string;
   hitterStats?: any;
   pitcherStats?: any;
+  stats?: any[];
+  targetStat?: any;
+  pa?: number;
+  ip?: number;
+  g?: number;
+  games?: number;
+  [key: string]: any;
+}
+
+/**
+ * 구글 스프레드시트 Profile_DB 시트의 K열(지명순위)에 '자유선발', '외국인선수', '아시아쿼터' 단어가 포함된
+ * 외국인/아시아쿼터/자유선발 선수를 식별하는 판정 함수입니다.
+ */
+export const EXCLUDED_DRAFT_KEYWORDS = ['자유선발', '외국인선수', '아시아쿼터'] as const;
+
+/**
+ * Profile_DB 시트에 등록된 K열(지명순위) 대상 선수명 매핑 (외국인 선수, 아시아쿼터, 자유선발)
+ */
+export const KNOWN_PROFILE_DB_EXCLUDED_PLAYERS = new Set<string>([
+  // LG 트윈스
+  '웰스', '카라스코', '리오스', '케네디', '치리노스', '톨허스트', '오스틴', '에르난데스', '엔스', '켈리', '플럿코', '코엔 윈',
+  // 삼성 라이온즈
+  '페덱', '보스', '오러클린', '사토시', '미야지', '디아즈', '레예스', '코너', '카디네스', '후라도', '뷰캐넌', '피렐라', '수아레즈', '와이드너', '가라비토', '맥키넌',
+  // SSG 랜더스
+  '마드리스', '긴지로', '타케다', '베니지아노', '해치', '화이트', '아빌라', '에레디아', '엘리아스', '앤더슨', '더거', '맥브룸', '맥카티', '시라카와',
+  // NC 다이노스
+  '블레인', '토다', '버하겐', '테일러', '라일리', '데이비슨', '하트', '카스타노', '페디', '요키시', '태너', '마틴',
+  // KT 위즈
+  '사우어', '대니엘', '로건', '보쉴리', '스기모토', '힐리어드', '쿠에바스', '벤자민', '로하스', '알포드', '슐서', '스티븐슨', '패트릭', '헤이수스',
+  // 두산 베어스
+  '세베리노', '잭로그', '카메론', '타무라', '타카다', '플렉센', '브랜든', '알칸타라', '발라조빅', '제러드', '딜런', '라모스', '케이브', '콜어빈',
+  // 롯데 자이언츠
+  '로드리게스', '비슬리', '이이무라', '쿄야마', '레이예스', '윌커슨', '반즈', '구드럼', '감보아', '렉스', '벨라스케즈', '스트레일리',
+  // 한화 이글스
+  '왕옌청', '에르난데스', '짐머맨', '쿠싱', '화이트', '페라자', '페냐', '산체스', '바리아', '와이스', '리베라토', '스미스', '오그레디', '윌리엄스', '폰세', '플로리얼',
+  // 키움 히어로즈
+  '유토', '로젠버그', '브룩스', '와일스', '히우라', '후라도', '헤이수스', '도슨', '엔마누엘', '러셀', '맥키니', '메르세데스', '스톤', '푸이그', '알칸타라',
+  // KIA 타이거즈
+  '위즈덤', '데일', '아데를린', '올러', '카스트로', '네일', '알드레드', '라우어', '소크라테스', '파노니', '크로우', '메디나', '스타우트'
+]);
+
+/**
+ * 선수 정보(지명순위 텍스트 또는 선수명)를 바탕으로 Profile_DB 시트의 K열(지명순위) 제외 기준에 해당하는지 판별합니다.
+ * (외국인 선수, 아시아쿼터, 자유선발)
+ */
+export function isProfileDbExcludedByDraftRank(player: {
+  draftRank?: string;
+  name?: string;
+  salary?: number;
+  serviceTime?: string;
+  draftYearDisplay?: string;
+  draftYear?: string | number;
+}): boolean {
+  if (!player) return false;
+  
+  const cleanName = (player.name || '').replace(/\s+/g, '');
+
+  // 1. Profile_DB 시트에 등록된 외국인선수/아시아쿼터/자유선발 선수 목록 매칭 (최우선 판정)
+  if (cleanName && KNOWN_PROFILE_DB_EXCLUDED_PLAYERS.has(cleanName)) {
+    return true;
+  }
+
+  // 2. K열(지명순위), 입단연도 등 모든 텍스트에 '자유선발', '외국인선수', '외국인', '아시아쿼터' 단어가 포함되어 있는지 확인
+  const textCandidates = [
+    player.draftRank,
+    player.draftYearDisplay,
+    player.draftYear,
+    (player as any)?.draftOrder,
+    (player as any)?.["지명순위"],
+    (player as any)?.["입단 연도"],
+    (player as any)?.["입단정보"]
+  ];
+
+  for (const text of textCandidates) {
+    if (text) {
+      const s = String(text).trim();
+      if (['자유선발', '외국인선수', '외국인', '아시아쿼터'].some((kw) => s.includes(kw))) {
+        return true;
+      }
+    }
+  }
+
+  // 3. 1997년생 베네수엘라 투수 '신상연'과 같이 동명이인이면서 자유선발인 케이스 (연봉 5억 이상)
+  if (cleanName === '신상연' && (player.salary || 0) >= 50000) {
+    return true;
+  }
+
+  return false;
 }
 
 export interface DbTeamRosterResult {
@@ -1151,6 +1691,8 @@ export async function fetchTeamRosterFromDatabase(teamName: string): Promise<DbT
     }
 
     if (rawList.length > 0) {
+      const targetCanonicalTeam = normalizeKboTeamName(trimmed);
+
       const parsedPlayers: DbTeamPlayer[] = rawList.map((r: any, idx: number) => {
         const pId = String(r.playerId || r.id || `p_${idx}`);
         
@@ -1161,7 +1703,7 @@ export async function fetchTeamRosterFromDatabase(teamName: string): Promise<DbT
         const warRaw = r["핵심 스탯(WAR)"] !== undefined ? r["핵심 스탯(WAR)"] : (r["WAR"] !== undefined ? r["WAR"] : (r.war !== undefined ? r.war : 0));
         const war = typeof warRaw === "number" ? warRaw : (parseFloat(String(warRaw)) || 0);
 
-        // 연봉 파싱 (DB 순수 숫자 형태 그대로 만원 단위 보존)
+        // 연봉 파싱 (2026년 기준 현재 연봉, 순수 숫자 형태 그대로 만원 단위 보존)
         const salary = parsePlayerSalaryToManwon(r["현재 연봉"] !== undefined ? r["현재 연봉"] : (r["현재연봉"] !== undefined ? r["현재연봉"] : (r["연봉"] !== undefined ? r["연봉"] : r.salary)));
 
         // 입단 연도 파싱
@@ -1173,25 +1715,176 @@ export async function fetchTeamRosterFromDatabase(teamName: string): Promise<DbT
         // 포지션 파싱 (투타 정보 제외)
         const position = cleanPosition(r["포지션"] || r.position || "내야수");
 
-        return {
+        // Profile_DB K열(지명순위) 파싱
+        const rawDraftRank = r["지명순위"] !== undefined ? r["지명순위"] : (r["지명 순위"] !== undefined ? r["지명 순위"] : (r["지명"] !== undefined ? r["지명"] : (r.draftRank !== undefined ? r.draftRank : (r.draftOrder !== undefined ? r.draftOrder : ""))));
+        const pName = String(r["선수명"] || r["이름"] || r.name || "선수").trim();
+        let draftRank = typeof rawDraftRank === "string" ? rawDraftRank.trim() : (rawDraftRank != null ? String(rawDraftRank).trim() : "");
+        if (!draftRank && KNOWN_PROFILE_DB_EXCLUDED_PLAYERS.has(pName)) {
+          draftRank = "외국인선수";
+        }
+
+        // 2026년 기준 실제 소속 구단 정확히 판정
+        const player2026TeamShort = extractPlayer2026Team(r) || targetCanonicalTeam;
+        const playerTeam = KBO_FULL_TEAMS[player2026TeamShort] || (player2026TeamShort ? player2026TeamShort : trimmed);
+
+        // 연도별 성적 배열(stats) 구성 (r.stats, r.history, r.stat2025 등에서 추출)
+        let playerStats: any[] = [];
+        if (Array.isArray(r.stats) && r.stats.length > 0) {
+          playerStats = r.stats.map((s: any) => ({
+            ...s,
+            year: Number(s.year || s.연도 || s.시즌) || 0,
+            war: extractWarFromObject(s) ?? (typeof s.war === 'number' ? s.war : parseFloat(String(s.war)) || 0)
+          }));
+        } else if (Array.isArray(r.history) && r.history.length > 0) {
+          playerStats = r.history.map((h: any) => ({
+            ...h,
+            year: Number(h.연도 || h.시즌 || h.year || h.Year) || 0,
+            war: extractWarFromObject(h) ?? h.war ?? 0
+          }));
+        }
+
+        // 2025년 순수 스탯 탐색 (r.stats/history 내 2025년, r.stat2025, 또는 루트 행 자체가 순수 2025년인 경우)
+        let explicit2025Stat: any = playerStats.find((s: any) => String(s.year || s.연도 || s.시즌) === '2025');
+        if (!explicit2025Stat && r.stat2025) {
+          explicit2025Stat = {
+            year: 2025,
+            ...r.stat2025,
+            war: extractWarFromObject(r.stat2025) ?? (typeof r.stat2025.war === 'number' ? r.stat2025.war : parseFloat(String(r.stat2025.war)) || 0)
+          };
+          playerStats.push(explicit2025Stat);
+        } else if (!explicit2025Stat && String(r["연도"] || r.year || r.season || r.시즌) === '2025') {
+          // 루트 행 자체가 순수 2025년도 데이터인 경우에만 루트 행 스탯을 2025년 성적으로 인정
+          explicit2025Stat = {
+            year: 2025,
+            war: Number(war.toFixed(2)),
+            salary: salary,
+            pa: r["타석"] ?? r["PA"] ?? r["pa"],
+            ip: r["이닝"] ?? r["IP"] ?? r["ip"],
+            g: r["경기"] ?? r["G"] ?? r["g"]
+          };
+          playerStats.unshift(explicit2025Stat);
+        } else if (!explicit2025Stat && (r["2025 WAR"] !== undefined || r["2025WAR"] !== undefined || r["2025년 WAR"] !== undefined)) {
+          // 명시적인 2025년도 전용 WAR 컬럼이 존재하는 경우
+          const raw2025War = r["2025 WAR"] ?? r["2025WAR"] ?? r["2025년 WAR"] ?? r["2025_WAR"] ?? r["25_WAR"];
+          if (raw2025War !== undefined && raw2025War !== null && String(raw2025War).trim() !== '') {
+            const parsed2025War = typeof raw2025War === 'number' ? raw2025War : parseFloat(String(raw2025War));
+            if (!isNaN(parsed2025War)) {
+              explicit2025Stat = {
+                year: 2025,
+                war: Number(parsed2025War.toFixed(2)),
+                salary: salary
+              };
+              playerStats.unshift(explicit2025Stat);
+            }
+          }
+        }
+
+        // 2025년 순수 스탯이 있는 경우에만 2025 세부 지표(타석, 이닝, 경기) 보강
+        const isRoot2025 = String(r["연도"] || r.year || r.season || r.시즌) === '2025';
+        let war2025Val: number | undefined = undefined;
+        let pa2025: any = undefined;
+        let ip2025: any = undefined;
+        let g2025: any = undefined;
+
+        if (explicit2025Stat) {
+          pa2025 = explicit2025Stat.pa ?? explicit2025Stat.PA ?? explicit2025Stat["타석"] ?? (isRoot2025 ? (r["타석"] ?? r["PA"] ?? r["pa"]) : undefined);
+          ip2025 = explicit2025Stat.ip ?? explicit2025Stat.IP ?? explicit2025Stat["이닝"] ?? (isRoot2025 ? (r["이닝"] ?? r["IP"] ?? r["ip"]) : undefined);
+          g2025 = explicit2025Stat.g ?? explicit2025Stat.G ?? explicit2025Stat["경기"] ?? explicit2025Stat["경기수"] ?? explicit2025Stat["출장"] ?? explicit2025Stat["출장경기"] ?? explicit2025Stat["등판"] ?? explicit2025Stat.games ?? explicit2025Stat.Games ?? (isRoot2025 ? (r["경기"] ?? r["G"] ?? r["g"] ?? r["경기수"] ?? r["출장"] ?? r["등판"] ?? r.games) : undefined);
+
+          // 추가로 pitcherStats / hitterStats 객체가 있다면 fallback 탐색
+          if (g2025 === undefined) {
+            const pStats = r.pitcherStats;
+            const hStats = r.hitterStats;
+            if (pStats && typeof pStats === 'object') {
+              g2025 = pStats.g ?? pStats.G ?? pStats["경기"] ?? pStats["경기수"] ?? pStats["등판"];
+            }
+            if (g2025 === undefined && hStats && typeof hStats === 'object') {
+              g2025 = hStats.g ?? hStats.G ?? hStats["경기"] ?? hStats["경기수"] ?? hStats["출장"];
+            }
+          }
+
+          if (pa2025 !== undefined) {
+            explicit2025Stat.pa = pa2025;
+            explicit2025Stat.PA = pa2025;
+            explicit2025Stat["타석"] = pa2025;
+          }
+          if (ip2025 !== undefined) {
+            explicit2025Stat.ip = ip2025;
+            explicit2025Stat.IP = ip2025;
+            explicit2025Stat["이닝"] = ip2025;
+          }
+          if (g2025 !== undefined) {
+            const parsedGNum = typeof g2025 === 'number' ? g2025 : parseInt(String(g2025), 10);
+            const validG = !isNaN(parsedGNum) ? parsedGNum : g2025;
+            explicit2025Stat.g = validG;
+            explicit2025Stat.G = validG;
+            explicit2025Stat["경기"] = validG;
+            explicit2025Stat.games = validG;
+          }
+
+          const rawWar = explicit2025Stat.war !== undefined ? explicit2025Stat.war : (explicit2025Stat.WAR ?? war);
+          war2025Val = Number((typeof rawWar === 'number' ? rawWar : parseFloat(String(rawWar)) || 0).toFixed(2));
+        }
+
+        const parsedGValue = g2025 !== undefined && g2025 !== null && g2025 !== '' && g2025 !== '-'
+          ? (typeof g2025 === 'number' ? g2025 : parseInt(String(g2025), 10))
+          : undefined;
+        const finalG = (parsedGValue !== undefined && !isNaN(parsedGValue)) ? parsedGValue : undefined;
+
+        const playerObj: DbTeamPlayer = {
           id: pId,
           playerId: r.playerId || pId,
           name: r["선수명"] || r["이름"] || r.name || "선수",
           age: age,
           position: position,
           war: Number(war.toFixed(2)),
+          war2025: war2025Val,
+          targetStat: explicit2025Stat || undefined,
           salary: salary,
           draftYear: draftInfo.draftYear,
           draftYearDisplay: draftInfo.display,
+          draftRank: draftRank,
           serviceTime: serviceTime,
-          team: r["구단명"] || r["구단"] || r["팀"] || r.team || trimmed,
+          team: playerTeam,
+          stats: playerStats,
           hitterStats: r.hitterStats || null,
-          pitcherStats: r.pitcherStats || null
+          pitcherStats: r.pitcherStats || null,
+          pa: pa2025 !== undefined ? (Number(pa2025) || pa2025) : undefined,
+          ip: ip2025 !== undefined ? (Number(ip2025) || ip2025) : undefined,
+          g: finalG,
+          games: finalG
         };
+
+        // 이적 선수 풀(crossTeamPlayerPool)에 선수의 2026년 소속 구단별로 등록
+        if (player2026TeamShort) {
+          if (!crossTeamPlayerPool.has(player2026TeamShort)) {
+            crossTeamPlayerPool.set(player2026TeamShort, new Map());
+          }
+          crossTeamPlayerPool.get(player2026TeamShort)!.set(playerObj.name, playerObj);
+        }
+
+        return playerObj;
       });
 
-      // 연봉 정보가 없는(salary <= 0) 선수는 제외하고, 연봉 높은 순(내림차순)으로 정렬
-      const validPlayers = parsedPlayers
+      // 1. 현재 조회된 데이터셋에서 2026년 소속 구단이 정확히 일치하는 선수만 1차 필터링
+      const teamMatchedPlayers = parsedPlayers.filter((p) => {
+        const pTeam = normalizeKboTeamName(p.team);
+        return pTeam === targetCanonicalTeam;
+      });
+
+      // 2. 다른 구단 조회 중 발견된 해당 구단의 2026년 이적 선수(예: 타 구단에서 이적해 온 선수) 보강
+      const pool = crossTeamPlayerPool.get(targetCanonicalTeam);
+      if (pool) {
+        for (const [name, poolPlayer] of pool.entries()) {
+          const exists = teamMatchedPlayers.some((p) => p.name === name || (p.id && poolPlayer.id && p.id === poolPlayer.id));
+          if (!exists && poolPlayer.salary && poolPlayer.salary > 0) {
+            teamMatchedPlayers.push(poolPlayer);
+          }
+        }
+      }
+
+      // 3. 연봉 정보가 없는(salary <= 0) 선수는 제외하고, 연봉 높은 순(내림차순)으로 정렬
+      const validPlayers = teamMatchedPlayers
         .filter((p) => typeof p.salary === "number" && p.salary > 0)
         .sort((a, b) => (b.salary || 0) - (a.salary || 0));
 
@@ -1553,6 +2246,309 @@ export async function fetchAppDataFromDatabase(): Promise<Player[]> {
   return [];
 }
 
+// 💡 Profile_DB (선수명 -> playerId 및 2026 연봉) 및 Roster_History_DB (26년 이전 과거 연봉) 메모리 캐시
+let profileDbRowsCache: any[] = Array.isArray((kboRosterDbSnapshot as any)?.profileDb)
+  ? (kboRosterDbSnapshot as any).profileDb
+  : [];
+let rosterHistorySheetCache: any[] = Array.isArray((kboRosterDbSnapshot as any)?.rosterHistoryDb)
+  ? (kboRosterDbSnapshot as any).rosterHistoryDb
+  : [];
+let profileNamePidMapCache: Record<string, string> = {};
+let profileCacheLoaded = profileDbRowsCache.length > 0;
+let rosterHistoryCacheTime = rosterHistorySheetCache.length > 0 ? Date.now() : 0;
+
+/**
+ * Profile_DB 시트에서 선수 이름(선수명)과 소속팀(team) 또는 playerId를 기반으로
+ * 정확한 선수 프로필 행(playerId 및 2026년 연봉 포함)을 찾는 헬퍼 함수
+ */
+export function findPlayerProfileInDbSync(
+  name: string,
+  team?: string,
+  playerId?: string | number
+): { playerId: string; 선수명: string; 연봉: number; 입단년도?: string; 총_등록일수?: number } | null {
+  const cleanName = (name || "").trim();
+  let targetPid = playerId !== undefined && playerId !== null
+    ? String(playerId).trim().replace(/\.0$/, "")
+    : "";
+  if (
+    targetPid.startsWith("db_player_") ||
+    targetPid.startsWith("gas_player_") ||
+    targetPid.startsWith("sample-") ||
+    !/^\d+$/.test(targetPid)
+  ) {
+    targetPid = "";
+  }
+
+  // 1) 유효한 숫자형 playerId가 주어진 경우 Profile_DB A열(playerId)에서 직접 확인
+  if (targetPid && profileDbRowsCache.length > 0) {
+    const byPid = profileDbRowsCache.find((row) => {
+      const rPid = String(getValue(row, ["playerId", "player_id", "playerid", "선수ID", "ID", "id"]) || "")
+        .trim()
+        .replace(/\.0$/, "");
+      return rPid === targetPid || parseInt(rPid, 10) === parseInt(targetPid, 10);
+    });
+    if (byPid) {
+      const rPid = String(getValue(byPid, ["playerId", "player_id", "playerid", "선수ID", "ID", "id"]) || "").trim().replace(/\.0$/, "");
+      const rName = String(getValue(byPid, ["선수명", "이름", "name", "Name"]) || cleanName).trim();
+      const rSal = Number(getValue(byPid, ["연봉", "현재 연봉", "현재연봉", "salary", "Salary"]) || 0);
+      return {
+        playerId: rPid,
+        선수명: rName,
+        연봉: rSal,
+        입단년도: String(getValue(byPid, ["입단년도", "입단 연도"]) || ""),
+        총_등록일수: Number(getValue(byPid, ["총_등록일수", "등록일수"]) || 0)
+      };
+    }
+  }
+
+  if (!cleanName) return null;
+
+  // 2) 선수명(B열)으로 Profile_DB 후보군 검색
+  const candidates = profileDbRowsCache.filter((row) => {
+    const rName = String(getValue(row, ["선수명", "이름", "name", "Name"]) || "").trim();
+    return rName === cleanName;
+  });
+
+  if (candidates.length === 0) return null;
+
+  let chosen = candidates[0];
+  if (candidates.length > 1 && team) {
+    const normTeam = normalizeKboTeamName(team);
+    if (normTeam) {
+      for (const cand of candidates) {
+        const cPid = String(getValue(cand, ["playerId", "id"]) || "").trim().replace(/\.0$/, "");
+        // Roster_History_DB의 최근 소속팀과 비교하여 동명이인 구분
+        const cHist = rosterHistorySheetCache
+          .filter((r) => String(getValue(r, ["playerId", "id"]) || "").trim().replace(/\.0$/, "") === cPid)
+          .sort((a, b) => Number(getValue(b, ["연도", "year"]) || 0) - Number(getValue(a, ["연도", "year"]) || 0));
+        if (cHist.length > 0) {
+          const histTeam = normalizeKboTeamName(String(getValue(cHist[0], ["팀", "구단", "team"]) || ""));
+          if (histTeam && histTeam === normTeam) {
+            chosen = cand;
+            break;
+          }
+        }
+        const draftTeam = normalizeKboTeamName(String(getValue(cand, ["입단년도", "입단 연도"]) || ""));
+        if (draftTeam && draftTeam === normTeam) {
+          chosen = cand;
+          break;
+        }
+      }
+    }
+  }
+
+  const chosenPid = String(getValue(chosen, ["playerId", "player_id", "playerid", "선수ID", "ID", "id"]) || "").trim().replace(/\.0$/, "");
+  const chosenName = String(getValue(chosen, ["선수명", "이름", "name", "Name"]) || cleanName).trim();
+  const chosenSal = Number(getValue(chosen, ["연봉", "현재 연봉", "현재연봉", "salary", "Salary"]) || 0);
+
+  if (chosenName && chosenPid && candidates.length === 1) {
+    profileNamePidMapCache[chosenName] = chosenPid;
+  }
+
+  return {
+    playerId: chosenPid,
+    선수명: chosenName,
+    연봉: chosenSal,
+    입단년도: String(getValue(chosen, ["입단년도", "입단 연도"]) || ""),
+    총_등록일수: Number(getValue(chosen, ["총_등록일수", "등록일수"]) || 0)
+  };
+}
+
+/**
+ * 동기식으로 Profile_DB에서 선수명과 playerId 및 2026년 연봉을 확인하고,
+ * Roster_History_DB에서 해당 playerId의 26년 이전 과거 연봉 이력을 즉시 추출하는 함수
+ */
+export function getPlayerSalaryHistoryFromDbSync(
+  name: string,
+  team?: string,
+  playerId?: string | number
+): { playerId: string; salaries: Record<number, number> } {
+  const cleanName = (name || "").trim();
+  const profile = findPlayerProfileInDbSync(cleanName, team, playerId);
+
+  let targetPid = profile?.playerId || "";
+  if (!targetPid && playerId !== undefined && playerId !== null) {
+    const rawPid = String(playerId).trim().replace(/\.0$/, "");
+    if (/^\d+$/.test(rawPid)) targetPid = rawPid;
+  }
+
+  const salaries: Record<number, number> = {};
+
+  // 1) Roster_History_DB 시트에서 playerId를 확인 후 2026년 이전 연봉(C열: 연도, F열: 연봉) 추출
+  if (targetPid && rosterHistorySheetCache.length > 0) {
+    for (const row of rosterHistorySheetCache) {
+      if (!row || typeof row !== "object") continue;
+      const rPidRaw = getValue(row, ["playerId", "player_id", "playerid", "선수ID", "ID", "id"]);
+      const rPid = rPidRaw !== undefined && rPidRaw !== null ? String(rPidRaw).trim().replace(/\.0$/, "") : "";
+      if (!rPid || (rPid !== targetPid && parseInt(rPid, 10) !== parseInt(targetPid, 10))) continue;
+
+      const yRaw = getValue(row, ["연도", "시즌", "year", "Year", "season"]);
+      const y = typeof yRaw === "number" ? yRaw : parseInt(String(yRaw || "").replace(/[^0-9]/g, ""), 10);
+      const salRaw = getValue(row, ["연봉", "확정연봉", "확정 연봉", "기준연봉", "기준 연봉", "연봉(만원)", "salary", "Salary"]);
+      const sal = parsePlayerSalary(salRaw);
+
+      // 2026년 이전 과거 연봉은 Roster_History_DB 시트 데이터 반영
+      if (y >= 2000 && y < 2026 && sal > 0) {
+        salaries[y] = sal;
+      } else if (y === 2026 && sal > 0 && !salaries[2026]) {
+        salaries[2026] = sal;
+      }
+    }
+  }
+
+  // 2) 2026년 연봉은 Profile_DB 시트(J열: 연봉)의 값을 최우선 반영
+  if (profile && profile.연봉 > 0) {
+    const sal2026 = parsePlayerSalary(profile.연봉);
+    if (sal2026 > 0) {
+      salaries[2026] = sal2026;
+    }
+  }
+
+  return { playerId: targetPid, salaries };
+}
+
+/**
+ * Profile_DB 및 구단 로스터 캐시에서 선수명(name)으로 고유 숫자형 playerId(A열)를 찾아내는 헬퍼 함수
+ */
+async function resolvePlayerIdFromProfileDb(cleanName: string, team?: string): Promise<string> {
+  if (!cleanName) return "";
+
+  // 1) Profile_DB 동기식 캐시에서 즉시 확인 (동명이인 구단 구분 포함)
+  const syncProfile = findPlayerProfileInDbSync(cleanName, team);
+  if (syncProfile && syncProfile.playerId) {
+    return syncProfile.playerId;
+  }
+
+  // 2) crossTeamPlayerPool (이미 조회된 구단 로스터 데이터)에서 확인
+  for (const [, teamMap] of crossTeamPlayerPool.entries()) {
+    const found = teamMap.get(cleanName);
+    if (found) {
+      const cand = String(found.playerId || found.id || "").trim().replace(/\.0$/, "");
+      if (/^\d+$/.test(cand)) {
+        profileNamePidMapCache[cleanName] = cand;
+        return cand;
+      }
+    }
+  }
+
+  const isBrowser = typeof window !== "undefined";
+  const timestamp = Date.now();
+  const proxyBase = isBrowser ? "/api/db/proxy-gas" : "http://localhost:3000/api/db/proxy-gas";
+
+  // 3) 백엔드 Profile_DB 프록시에서 선수명 조회
+  try {
+    const res = await fetch(`${proxyBase}?sheetName=Profile_DB&name=${encodeURIComponent(cleanName)}&t=${timestamp}`);
+    if (res.ok) {
+      const data = await res.json();
+      const rows = Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : []);
+      for (const r of rows) {
+        const rName = String(getValue(r, ["선수명", "이름", "name", "Name"]) || "").trim();
+        const rawPid = getValue(r, ["playerId", "player_id", "playerid", "선수ID", "id", "ID"]);
+        const cleanPid = rawPid !== undefined && rawPid !== null ? String(rawPid).trim().replace(/\.0$/, "") : "";
+        if (rName === cleanName && /^\d+$/.test(cleanPid)) {
+          return cleanPid;
+        }
+      }
+    }
+  } catch (_) {}
+
+  // 4) 마지막 대안: fetchPlayerFromDatabase에서 추출
+  try {
+    const dbRes = await fetchPlayerFromDatabase(cleanName, team);
+    if (dbRes.success && dbRes.records.length > 0) {
+      for (const r of dbRes.records) {
+        const cand = getValue(r, ["playerId", "player_id", "playerid", "선수ID", "ID", "id"]);
+        if (cand !== undefined && cand !== null) {
+          const sCand = String(cand).trim().replace(/\.0$/, "");
+          if (/^\d+$/.test(sCand)) {
+            profileNamePidMapCache[cleanName] = sCand;
+            return sCand;
+          }
+        }
+      }
+    }
+  } catch (_) {}
+
+  return "";
+}
+
+/**
+ * Profile_DB 시트에서 선수 이름과 playerId 및 2026년 연봉을 확인한 뒤,
+ * Roster_History_DB 시트에서 해당 playerId의 26년 이전 과거 연봉(C열: 연도, F열: 연봉)을 불러오는 함수
+ * - 반환: { [연도]: 연봉(원 단위) }
+ */
+export async function fetchPlayerSalaryHistory(
+  name: string,
+  team?: string,
+  playerId?: string | number
+): Promise<Record<number, number>> {
+  try {
+    const isBrowser = typeof window !== "undefined";
+    const timestamp = Date.now();
+    const cleanName = (name || "").trim();
+    if (!cleanName && !playerId) return {};
+
+    // 1. 로컬에 동기화된 Profile_DB + Roster_History_DB 스냅샷에서 즉시 조회
+    const syncResult = getPlayerSalaryHistoryFromDbSync(cleanName, team, playerId);
+    let targetPid = syncResult.playerId;
+    const parsedHistory: Record<number, number> = { ...syncResult.salaries };
+
+    // 2. playerId가 아직 없으면 비동기 Profile_DB 리졸버로 확인
+    if (!targetPid && cleanName) {
+      targetPid = await resolvePlayerIdFromProfileDb(cleanName, team);
+      if (targetPid) {
+        const retrySync = getPlayerSalaryHistoryFromDbSync(cleanName, team, targetPid);
+        Object.assign(parsedHistory, retrySync.salaries);
+      }
+    }
+
+    // 3. 백엔드 /api/db/roster-history 엔드포인트로 최신 시트 데이터 확인 및 병합
+    try {
+      const params = new URLSearchParams();
+      if (cleanName) params.set("name", cleanName);
+      if (team) params.set("team", team);
+      if (targetPid) params.set("playerId", targetPid);
+      params.set("t", String(timestamp));
+
+      const apiUrl = isBrowser
+        ? `/api/db/roster-history?${params.toString()}`
+        : `http://localhost:3000/api/db/roster-history?${params.toString()}`;
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 8000);
+      const res = await fetch(apiUrl, { signal: controller.signal });
+      clearTimeout(timeoutId);
+
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.playerId && !targetPid) {
+          targetPid = String(data.playerId).trim();
+        }
+        const historyObj = data?.salaries || data?.salaryHistory;
+        if (historyObj && typeof historyObj === "object" && !Array.isArray(historyObj)) {
+          for (const [yStr, salVal] of Object.entries(historyObj)) {
+            const y = parseInt(yStr, 10);
+            const sal = parsePlayerSalary(salVal);
+            if (y >= 2000 && y <= 2030 && sal > 0) {
+              parsedHistory[y] = sal;
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    console.log(
+      `🔍 [Profile_DB + Roster_History_DB 연동 완료] 선수명: '${cleanName}', 고유 playerId: '${targetPid || "없음"}', 연도별 연봉:`,
+      parsedHistory
+    );
+
+    return parsedHistory;
+  } catch (error) {
+    console.error(`[dbService] fetchPlayerSalaryHistory 에러:`, error);
+    return {};
+  }
+}
+
 /**
  * 소속 선수 (App_data_DB) 데이터베이스 영구 삭제 처리 함수
  * 1순위: 백엔드 프록시 (/api/db/delete-player) 전송 (Node.js 환경)
@@ -1887,8 +2883,12 @@ export function mapRawToPlayer(raw: any, index: number = 0): Player | null {
   const contractPeriod = raw["에이전트 계약기간"] || raw["에이전트 계약기간 관리"] || raw["계약기간"] || "-";
   const agent = raw["에이전트"] || raw["담당 에이전트"] || raw.agent || "미지정";
 
-  return {
-    id: String(raw.id || raw.playerId || `gas_player_${index}_${Date.now()}`),
+  const rawPid = getValue(raw, ["playerId", "player_id", "선수ID", "id", "ID"]);
+  const cleanPid = rawPid !== undefined && rawPid !== null ? String(rawPid).trim().replace(/\.0$/, "") : "";
+  const validPid = /^\d+$/.test(cleanPid) ? cleanPid : undefined;
+
+  const mappedPlayer: Player = {
+    id: validPid || String(raw.id || raw.playerId || `gas_player_${index}_${Date.now()}`),
     name: cleanName,
     team: String(team).trim(),
     position,
@@ -1900,5 +2900,9 @@ export function mapRawToPlayer(raw: any, index: number = 0): Player | null {
     agent,
     stats
   };
+  if (validPid) {
+    (mappedPlayer as any).playerId = validPid;
+  }
+  return mappedPlayer;
 }
 
