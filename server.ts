@@ -317,6 +317,35 @@ app.get("/api/db/proxy-gas", async (req, res) => {
     }
 
     if (requestedSheet.toLowerCase() === "roster_history_db") {
+      // 1순위: 구글 시트 Roster_History_DB 실시간 프록시 조회 (E열 대표팀 포함 최신 데이터)
+      try {
+        const GAS_DB_URL = "https://script.google.com/macros/s/AKfycbzuv-TBMbIKSM0gUPrb3d99kG82BWvKTXrrdOyQhlYvWf1QKOG5dsNNC5xFM74c/exec";
+        const queryString = new URLSearchParams(req.query as Record<string, string>).toString();
+        const gasRes = await fetch(`${GAS_DB_URL}?${queryString}`, {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          redirect: "follow",
+          signal: AbortSignal.timeout(10000)
+        });
+        if (gasRes.ok) {
+          const rawText = (await gasRes.text()).trim();
+          if (rawText.startsWith("{") || rawText.startsWith("[")) {
+            const parsed = JSON.parse(rawText);
+            const liveRows = Array.isArray(parsed)
+              ? parsed
+              : (Array.isArray(parsed?.data) ? parsed.data : []);
+            if (liveRows.length > 0) {
+              if (!requestedPid) {
+                liveRosterHistoryDb = liveRows;
+              }
+              return res.json(Array.isArray(parsed) ? { status: "success", data: liveRows } : parsed);
+            }
+          }
+        }
+      } catch (_) {
+        // 원격 GAS 응답 실패 시 로컬 스냅샷으로 안전하게 fallback
+      }
+
       await ensureSheetsLoaded();
       let rows = liveRosterHistoryDb;
       if (requestedPid && /^\d+$/.test(requestedPid)) {
@@ -839,6 +868,7 @@ interface RosterHistoryDbRecord {
   팀: string;
   연도: number;
   "선수 등록일수": number;
+  대표팀?: string; // E열: 국가대표 포상일수 텍스트 (예: "WBC 10(1라운드)")
   연봉: number; // 2026년 이전 과거 연봉 (만원 단위)
 }
 
@@ -847,6 +877,8 @@ let liveProfileDb: ProfileDbRecord[] = [];
 let liveRosterHistoryDb: RosterHistoryDbRecord[] = [];
 let lastSheetSyncTime = 0;
 let isSyncingSheets = false;
+let activeSyncPromise: Promise<void> | null = null;
+const SHEET_SYNC_TTL_MS = 10 * 60 * 1000; // 10분
 
 function loadSnapshotFromDisk() {
   try {
@@ -865,10 +897,13 @@ function loadSnapshotFromDisk() {
 loadSnapshotFromDisk();
 
 async function syncProfileAndRosterHistoryFromGas(): Promise<void> {
-  if (isSyncingSheets) return;
+  if (isSyncingSheets && activeSyncPromise) {
+    return activeSyncPromise;
+  }
   isSyncingSheets = true;
-  const GAS_DB_URL = "https://script.google.com/macros/s/AKfycbzuv-TBMbIKSM0gUPrb3d99kG82BWvKTXrrdOyQhlYvWf1QKOG5dsNNC5xFM74c/exec";
-  const testId = `temp_sync_${Date.now()}`;
+  const runSync = async () => {
+    const GAS_DB_URL = "https://script.google.com/macros/s/AKfycbzuv-TBMbIKSM0gUPrb3d99kG82BWvKTXrrdOyQhlYvWf1QKOG5dsNNC5xFM74c/exec";
+    const testId = `temp_sync_${Date.now()}`;
 
   try {
     const payload = {
@@ -881,41 +916,61 @@ async function syncProfileAndRosterHistoryFromGas(): Promise<void> {
       "선수명": "TEMP_SYNC",
       "소속구단": '=JOIN("|", ARRAYFORMULA(Profile_DB!A2:A350 & "~" & Profile_DB!B2:B350 & "~" & Profile_DB!C2:C350 & "~" & Profile_DB!J2:J350 & "~" & Profile_DB!L2:L350 & "~" & Profile_DB!M2:M350))',
       "포지션": '=JOIN("|", ARRAYFORMULA(Profile_DB!A351:A700 & "~" & Profile_DB!B351:B700 & "~" & Profile_DB!C351:C700 & "~" & Profile_DB!J351:J700 & "~" & Profile_DB!L351:L700 & "~" & Profile_DB!M351:M700))',
-      "1군등록일수": '=JOIN("|", ARRAYFORMULA(Roster_History_DB!A2:A450 & "~" & Roster_History_DB!B2:B450 & "~" & Roster_History_DB!C2:C450 & "~" & Roster_History_DB!D2:D450 & "~" & Roster_History_DB!F2:F450))',
-      "현재연봉": '=JOIN("|", ARRAYFORMULA(Roster_History_DB!A451:A900 & "~" & Roster_History_DB!B451:B900 & "~" & Roster_History_DB!C451:C900 & "~" & Roster_History_DB!D451:D900 & "~" & Roster_History_DB!F451:F900))',
-      "WAR": '=JOIN("|", ARRAYFORMULA(Roster_History_DB!A901:A1350 & "~" & Roster_History_DB!B901:B1350 & "~" & Roster_History_DB!C901:C1350 & "~" & Roster_History_DB!D901:D1350 & "~" & Roster_History_DB!F901:F1350))',
-      "wRC+": '=JOIN("|", ARRAYFORMULA(Roster_History_DB!A1351:A1800 & "~" & Roster_History_DB!B1351:B1800 & "~" & Roster_History_DB!C1351:C1800 & "~" & Roster_History_DB!D1351:D1800 & "~" & Roster_History_DB!F1351:F1800))',
-      "OPS": '=JOIN("|", ARRAYFORMULA(Roster_History_DB!A1801:A2250 & "~" & Roster_History_DB!B1801:B2250 & "~" & Roster_History_DB!C1801:C2250 & "~" & Roster_History_DB!D1801:D2250 & "~" & Roster_History_DB!F1801:F2250))',
-      "CS%": '=JOIN("|", ARRAYFORMULA(Roster_History_DB!A2251:A2700 & "~" & Roster_History_DB!B2251:B2700 & "~" & Roster_History_DB!C2251:C2700 & "~" & Roster_History_DB!D2251:D2700 & "~" & Roster_History_DB!F2251:F2700))',
-      "PB/9": '=JOIN("|", ARRAYFORMULA(Roster_History_DB!A2701:A3150 & "~" & Roster_History_DB!B2701:B3150 & "~" & Roster_History_DB!C2701:C3150 & "~" & Roster_History_DB!D2701:D3150 & "~" & Roster_History_DB!F2701:F3150))',
-      "RF9": '=JOIN("|", ARRAYFORMULA(Roster_History_DB!A3151:A3650 & "~" & Roster_History_DB!B3151:B3650 & "~" & Roster_History_DB!C3151:C3650 & "~" & Roster_History_DB!D3151:D3650 & "~" & Roster_History_DB!F3151:F3650))'
+      "1군등록일수": '=JOIN("|", ARRAYFORMULA(Roster_History_DB!A2:A450 & "~" & Roster_History_DB!B2:B450 & "~" & Roster_History_DB!C2:C450 & "~" & Roster_History_DB!D2:D450 & "~" & Roster_History_DB!E2:E450 & "~" & Roster_History_DB!F2:F450))',
+      "현재연봉": '=JOIN("|", ARRAYFORMULA(Roster_History_DB!A451:A900 & "~" & Roster_History_DB!B451:B900 & "~" & Roster_History_DB!C451:C900 & "~" & Roster_History_DB!D451:D900 & "~" & Roster_History_DB!E451:E900 & "~" & Roster_History_DB!F451:F900))',
+      "WAR": '=JOIN("|", ARRAYFORMULA(Roster_History_DB!A901:A1350 & "~" & Roster_History_DB!B901:B1350 & "~" & Roster_History_DB!C901:C1350 & "~" & Roster_History_DB!D901:D1350 & "~" & Roster_History_DB!E901:E1350 & "~" & Roster_History_DB!F901:F1350))',
+      "wRC+": '=JOIN("|", ARRAYFORMULA(Roster_History_DB!A1351:A1800 & "~" & Roster_History_DB!B1351:B1800 & "~" & Roster_History_DB!C1351:C1800 & "~" & Roster_History_DB!D1351:D1800 & "~" & Roster_History_DB!E1351:E1800 & "~" & Roster_History_DB!F1351:F1800))',
+      "OPS": '=JOIN("|", ARRAYFORMULA(Roster_History_DB!A1801:A2250 & "~" & Roster_History_DB!B1801:B2250 & "~" & Roster_History_DB!C1801:C2250 & "~" & Roster_History_DB!D1801:D2250 & "~" & Roster_History_DB!E1801:E2250 & "~" & Roster_History_DB!F1801:F2250))',
+      "CS%": '=JOIN("|", ARRAYFORMULA(Roster_History_DB!A2251:A2700 & "~" & Roster_History_DB!B2251:B2700 & "~" & Roster_History_DB!C2251:C2700 & "~" & Roster_History_DB!D2251:D2700 & "~" & Roster_History_DB!E2251:E2700 & "~" & Roster_History_DB!F2251:F2700))',
+      "PB/9": '=JOIN("|", ARRAYFORMULA(Roster_History_DB!A2701:A3150 & "~" & Roster_History_DB!B2701:B3150 & "~" & Roster_History_DB!C2701:C3150 & "~" & Roster_History_DB!D2701:D3150 & "~" & Roster_History_DB!E2701:E3150 & "~" & Roster_History_DB!F2701:F3150))',
+      "RF9": '=JOIN("|", ARRAYFORMULA(Roster_History_DB!A3151:A3750 & "~" & Roster_History_DB!B3151:B3750 & "~" & Roster_History_DB!C3151:C3750 & "~" & Roster_History_DB!D3151:D3750 & "~" & Roster_History_DB!E3151:E3750 & "~" & Roster_History_DB!F3151:F3750))'
     };
 
-    await fetch(`${GAS_DB_URL}?sheetName=Sample_Player_DB`, {
+    const postRes = await fetch(`${GAS_DB_URL}?sheetName=Sample_Player_DB`, {
       method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      redirect: "follow",
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(10000)
     });
+    if (!postRes.ok) {
+      return;
+    }
 
-    const getRes = await fetch(`${GAS_DB_URL}?sheetName=Sample_Player_DB&t=${Date.now()}`, {
-      signal: AbortSignal.timeout(10000)
-    });
-    const getJson: any = await getRes.json();
-    const row = (getJson?.data || []).find((r: any) => r["ID(고유값)"] === testId);
+    let getJson: any = null;
+    try {
+      const getRes = await fetch(`${GAS_DB_URL}?sheetName=Sample_Player_DB&t=${Date.now()}`, {
+        headers: { Accept: "application/json" },
+        redirect: "follow",
+        signal: AbortSignal.timeout(10000)
+      });
+      if (getRes.ok) {
+        const rawText = (await getRes.text()).trim();
+        if (rawText.startsWith("{") || rawText.startsWith("[")) {
+          getJson = JSON.parse(rawText);
+        }
+      }
+    } finally {
+      await fetch(`${GAS_DB_URL}?sheetName=Sample_Player_DB&action=delete_sample`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        redirect: "follow",
+        body: JSON.stringify({
+          action: "delete_sample",
+          sheetName: "Sample_Player_DB",
+          targetSheet: "Sample_Player_DB",
+          type: "sample_player",
+          id: testId,
+          name: "TEMP_SYNC",
+          "선수명": "TEMP_SYNC"
+        }),
+        signal: AbortSignal.timeout(10000)
+      }).catch(() => {});
+    }
 
-    await fetch(`${GAS_DB_URL}?sheetName=Sample_Player_DB&action=delete_sample`, {
-      method: "POST",
-      body: JSON.stringify({
-        action: "delete_sample",
-        sheetName: "Sample_Player_DB",
-        targetSheet: "Sample_Player_DB",
-        type: "sample_player",
-        id: testId,
-        name: "TEMP_SYNC",
-        "선수명": "TEMP_SYNC"
-      }),
-      signal: AbortSignal.timeout(10000)
-    });
+    const row = Array.isArray(getJson?.data)
+      ? getJson.data.find((r: any) => r["ID(고유값)"] === testId)
+      : null;
 
     if (row) {
       const profileRaw = [row["소속구단"], row["포지션"]].join("|");
@@ -941,18 +996,26 @@ async function syncProfileAndRosterHistoryFromGas(): Promise<void> {
 
       const nextRosterHistoryDb: RosterHistoryDbRecord[] = [];
       for (const line of rosterRaw.split("|")) {
-        const [pid, team, year, days, salary] = line.split("~");
+        const parts = line.split("~");
+        const [pid, team, year, days, nationalTeam, salary] = parts.length >= 6
+          ? parts
+          : [parts[0], parts[1], parts[2], parts[3], "", parts[4]];
         if (pid && year && /^\d+$/.test(pid.trim())) {
           const y = Number(year.trim());
           const sal = Number(String(salary || "0").replace(/[^0-9.-]/g, "")) || 0;
+          const ntText = (nationalTeam || "").trim();
           if (y >= 2000 && y <= 2030) {
-            nextRosterHistoryDb.push({
+            const rec: RosterHistoryDbRecord = {
               playerId: pid.trim(),
               팀: (team || "").trim(),
               연도: y,
               "선수 등록일수": Number(String(days || "0").replace(/[^0-9.-]/g, "")) || 0,
               연봉: sal
-            });
+            };
+            if (ntText) {
+              rec.대표팀 = ntText;
+            }
+            nextRosterHistoryDb.push(rec);
           }
         }
       }
@@ -977,18 +1040,30 @@ async function syncProfileAndRosterHistoryFromGas(): Promise<void> {
         } catch (_) {}
       }
     }
-  } catch (err) {
-    console.warn("[DB Sync] 실시간 시트 동기화 실패 (스냅샷 유지):", err);
+  } catch (err: any) {
+    console.log("[DB Sync] 스냅샷 데이터 유지:", err?.message || "원격 시트 응답 없음");
   } finally {
     isSyncingSheets = false;
+    activeSyncPromise = null;
   }
+  };
+  activeSyncPromise = runSync();
+  return activeSyncPromise;
 }
 
 async function ensureSheetsLoaded(): Promise<void> {
   if (liveProfileDb.length === 0 || liveRosterHistoryDb.length === 0) {
     loadSnapshotFromDisk();
   }
-  if (liveProfileDb.length === 0 || liveRosterHistoryDb.length === 0) {
+  const hasNationalTeamData = liveRosterHistoryDb.some((r) => Boolean(r.대표팀));
+  const isSyncExpired = Date.now() - lastSheetSyncTime > SHEET_SYNC_TTL_MS;
+
+  if (
+    liveProfileDb.length === 0 ||
+    liveRosterHistoryDb.length === 0 ||
+    !hasNationalTeamData ||
+    isSyncExpired
+  ) {
     await syncProfileAndRosterHistoryFromGas();
   }
 }
@@ -1044,7 +1119,15 @@ function findPlayerInProfileDb(
 
 app.get("/api/db/roster-history", async (req, res) => {
   try {
-    await ensureSheetsLoaded();
+    const forceRefresh = String(req.query.refresh || "").toLowerCase() === "true";
+    if (forceRefresh) {
+      if (liveProfileDb.length === 0 || liveRosterHistoryDb.length === 0) {
+        loadSnapshotFromDisk();
+      }
+      await syncProfileAndRosterHistoryFromGas();
+    } else {
+      await ensureSheetsLoaded();
+    }
 
     const playerName = String(req.query.name || req.query.playerName || "").trim();
     const teamName = String(req.query.team || req.query.teamName || "").trim();

@@ -17,7 +17,9 @@ import {
   savePlayerToDatabase,
   deletePlayerFromDatabase,
   mapRawToPlayer,
-  fetchAppDataFromDatabase
+  fetchAppDataFromDatabase,
+  calculateKboFaServiceTimeFromDbSync,
+  syncRosterHistoryCacheFromServer
 } from "../services/dbService";
 import {
   Users,
@@ -141,6 +143,7 @@ export default function Home() {
   const [isBatchSyncing, setIsBatchSyncing] = useState(false);
   const [batchSyncProgress, setBatchSyncProgress] = useState<string>("");
   const [syncingPlayerId, setSyncingPlayerId] = useState<string | null>(null);
+  const [rosterSyncVersion, setRosterSyncVersion] = useState(0);
 
   // 구글 Apps Script Web App 직접 하드코딩 엔드포인트 주소
   const GAS_DB_URL = "https://script.google.com/macros/s/AKfycbzuv-TBMbIKSM0gUPrb3d99kG82BWvKTXrrdOyQhlYvWf1QKOG5dsNNC5xFM74c/exec";
@@ -149,6 +152,12 @@ export default function Home() {
   useEffect(() => {
     const fetchDashboardPlayers = async () => {
       try {
+        // 구글 시트 최신 Roster_History_DB(E열 대표팀 포상일수 포함) 메모리 캐시 동기화
+        const historySynced = await syncRosterHistoryCacheFromServer();
+        if (historySynced) {
+          setRosterSyncVersion((v) => v + 1);
+        }
+
         const mappedPlayers = await fetchAppDataFromDatabase();
         console.log('대시보드 데이터 로드 성공 (총 ' + mappedPlayers.length + '명):', mappedPlayers);
 
@@ -169,7 +178,14 @@ export default function Home() {
                           p.draftYear = parsedD.draftYear;
                         }
                       }
-                      if (match.serviceTime && match.serviceTime !== "0일" && match.serviceTime !== "1년 0일") {
+                      const kboFaService = calculateKboFaServiceTimeFromDbSync(
+                        p.name,
+                        p.team,
+                        match.playerId ?? (p as any).playerId ?? p.id
+                      );
+                      if (kboFaService) {
+                        p.serviceTime = kboFaService.formatted;
+                      } else if (match.serviceTime && match.serviceTime !== "0일" && match.serviceTime !== "1년 0일") {
                         p.serviceTime = match.serviceTime;
                       }
                     }
@@ -209,13 +225,20 @@ export default function Home() {
     fetchDashboardPlayers();
   }, []);
 
-  // 2. 다른 컴포넌트나 탭에서 선수가 등록/수정/삭제되었을 때 이벤트 수신
+  // 2. 다른 컴포넌트나 탭에서 선수가 등록/수정/삭제되거나 Roster_History_DB가 갱신되었을 때 이벤트 수신
   useEffect(() => {
     const handleUpdate = () => {
       setPlayers(loadStoredPlayers());
     };
+    const handleRosterHistoryUpdated = () => {
+      setRosterSyncVersion((v) => v + 1);
+    };
     window.addEventListener("kbo_players_updated", handleUpdate);
-    return () => window.removeEventListener("kbo_players_updated", handleUpdate);
+    window.addEventListener("kbo_roster_history_updated", handleRosterHistoryUpdated);
+    return () => {
+      window.removeEventListener("kbo_players_updated", handleUpdate);
+      window.removeEventListener("kbo_roster_history_updated", handleRosterHistoryUpdated);
+    };
   }, []);
 
   const showToast = (msg: string) => {
@@ -733,10 +756,21 @@ export default function Home() {
                         <span className="text-[11px] text-gray-400 font-normal whitespace-nowrap text-left block">
                           {player.draftYear > 0 ? `입단 ${player.draftYear}년` : "입단연도 미상"}
                         </span>
-                        <span className="text-[10px] text-gray-300 font-medium whitespace-nowrap text-left block">
-                          {player.serviceTime && player.serviceTime !== "-" && player.serviceTime !== "0일"
-                            ? formatServiceTimeWithComma(player.serviceTime)
-                            : "기록 없음"}
+                        <span
+                          data-roster-sync={rosterSyncVersion}
+                          className="text-[10px] text-gray-300 font-medium whitespace-nowrap text-left block"
+                        >
+                          {(() => {
+                            const kboFaService = calculateKboFaServiceTimeFromDbSync(
+                              player.name,
+                              player.team,
+                              (player as any).playerId ?? player.id
+                            );
+                            const resolvedServiceTime = kboFaService ? kboFaService.formatted : player.serviceTime;
+                            return resolvedServiceTime && resolvedServiceTime !== "-" && resolvedServiceTime !== "0일"
+                              ? formatServiceTimeWithComma(resolvedServiceTime)
+                              : "기록 없음";
+                          })()}
                         </span>
                       </div>
                     </td>

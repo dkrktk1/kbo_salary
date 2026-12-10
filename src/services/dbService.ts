@@ -1124,7 +1124,15 @@ export function convertDbToPlayer(
   const position = cleanPosition(latestRecord.포지션 || fallbackBase?.position || "내야수");
   const age = parsePlayerAge(latestRecord.나이 ?? latestRecord.age ?? summaryRec?.나이 ?? fallbackBase?.age);
   const draftInfo = parseDraftYear(latestRecord["입단 연도"] ?? latestRecord["입단연도"] ?? latestRecord.입단연도 ?? summaryRec?.["입단 연도"] ?? fallbackBase?.draftYear);
-  const serviceTime = parseServiceTime(latestRecord["등록일수"] !== undefined ? latestRecord["등록일수"] : (latestRecord.등록일수 ?? summaryRec?.["등록일수"] ?? fallbackBase?.serviceTime));
+  const rawPidForService =
+    getValue(latestRecord, ["playerId", "player_id", "playerid", "선수ID", "ID", "id"]) ??
+    getValue(summaryRec, ["playerId", "player_id", "playerid", "선수ID", "ID", "id"]) ??
+    (fallbackBase as any)?.playerId ??
+    fallbackBase?.id;
+  const kboFaService = calculateKboFaServiceTimeFromDbSync(name, team, rawPidForService);
+  const serviceTime = kboFaService
+    ? kboFaService.formatted
+    : parseServiceTime(latestRecord["등록일수"] !== undefined ? latestRecord["등록일수"] : (latestRecord.등록일수 ?? summaryRec?.["등록일수"] ?? fallbackBase?.serviceTime));
   const salaryCurrent = parsePlayerSalary(latestRecord["현재 연봉"] !== undefined ? latestRecord["현재 연봉"] : (latestRecord["현재연봉"] ?? latestRecord.연봉 ?? summaryRec?.["현재 연봉"] ?? fallbackBase?.salaryCurrent));
   
   const latestAvg = parsePlayerAvg(latestRecord.타율 ?? latestRecord.AVG ?? latestRecord.avg ?? latestRecord.Avg) ?? 0;
@@ -1559,10 +1567,12 @@ export function parseServiceTimeFaStatus(rawService: any): ServiceTimeFaStatus {
   }
 
   const str = String(rawService).trim();
+  // 괄호 안 누적 일수 표기(예: "(총 668일)", "(568일)")는 FA 년/일 파싱에서 제외하여 오파싱 방지
+  const mainStr = str.replace(/\([^)]*\)/g, "").trim();
 
   // 2. 'X년 Y일' 또는 'X시즌 Y일' 정규식 파싱
-  const yearMatch = str.match(/(\d+)\s*(?:년|시즌)/);
-  const dayMatch = str.match(/(\d+)\s*일/);
+  const yearMatch = mainStr.match(/(\d+)\s*(?:년|시즌)/);
+  const dayMatch = mainStr.match(/(\d+)\s*일/);
 
   let parsedYears = yearMatch ? parseInt(yearMatch[1], 10) : 0;
   let parsedDays = dayMatch ? parseInt(dayMatch[1], 10) : 0;
@@ -1616,9 +1626,10 @@ export function parseServiceTimeFaStatus(rawService: any): ServiceTimeFaStatus {
  */
 export function formatServiceTimeWithComma(str: string): string {
   if (!str) return "";
-  return str.replace(/\(([\d,]+)\s*일\)/g, (_, digits) => {
+  return str.replace(/\((총\s*)?([\d,]+)\s*일\)/g, (_, prefix, digits) => {
     const num = parseInt(digits.replace(/,/g, ""), 10);
-    return isNaN(num) ? `(${digits}일)` : `(${num.toLocaleString()}일)`;
+    const label = prefix ? prefix : "";
+    return isNaN(num) ? `(${label}${digits}일)` : `(${label}${num.toLocaleString()}일)`;
   });
 }
 
@@ -1709,9 +1720,6 @@ export async function fetchTeamRosterFromDatabase(teamName: string): Promise<DbT
         // 입단 연도 파싱
         const draftInfo = parseDraftYear(r["입단 연도"] !== undefined ? r["입단 연도"] : (r["입단연도"] !== undefined ? r["입단연도"] : r.draftYear));
 
-        // 등록일수 파싱
-        const serviceTime = parseServiceTime(r["등록일수"] !== undefined ? r["등록일수"] : (r["총등록일수"] !== undefined ? r["총등록일수"] : r.serviceTime));
-
         // 포지션 파싱 (투타 정보 제외)
         const position = cleanPosition(r["포지션"] || r.position || "내야수");
 
@@ -1726,6 +1734,12 @@ export async function fetchTeamRosterFromDatabase(teamName: string): Promise<DbT
         // 2026년 기준 실제 소속 구단 정확히 판정
         const player2026TeamShort = extractPlayer2026Team(r) || targetCanonicalTeam;
         const playerTeam = KBO_FULL_TEAMS[player2026TeamShort] || (player2026TeamShort ? player2026TeamShort : trimmed);
+
+        // 등록일수 파싱 (KBO 공식 규약 기반 Roster_History_DB 계산 최우선 적용)
+        const kboFaService = calculateKboFaServiceTimeFromDbSync(pName, playerTeam, pId);
+        const serviceTime = kboFaService
+          ? kboFaService.formatted
+          : parseServiceTime(r["등록일수"] !== undefined ? r["등록일수"] : (r["총등록일수"] !== undefined ? r["총등록일수"] : r.serviceTime));
 
         // 연도별 성적 배열(stats) 구성 (r.stats, r.history, r.stat2025 등에서 추출)
         let playerStats: any[] = [];
@@ -2407,6 +2421,244 @@ export function getPlayerSalaryHistoryFromDbSync(
   return { playerId: targetPid, salaries };
 }
 
+export interface KboFaServiceTimeResult {
+  playerId: string;
+  fullSeasons: number;
+  partialDaysSum: number;
+  extraSeasons: number;
+  seasons: number;
+  remainDays: number;
+  totalRawDays: number;
+  nationalTeamBonusDays: number;
+  display: string;
+  formatted: string;
+}
+
+/**
+ * Roster_History_DB E열('대표팀') 국가대표 포상일수 파서
+ * - 문자열에서 여는 괄호 '(' 바로 앞에 위치한 숫자를 모두 찾아 합산 (/(\d+)\s*\(/g)
+ *   예: "WBC 10(1라운드)" -> 10
+ *       "APBC 10(준우승)" -> 10
+ *       "프리미어12 10(5위)" -> 10 (대회명의 12, 괄호 안의 5는 무시)
+ *       "아시안게임 병역(금메달)" -> 0
+ *       "WBC 10(1라운드), 아시안게임 25(금메달)" -> 35
+ * - 예외 처리: 괄호 패턴 매칭이 없고 순수 숫자("10") 또는 "10일" 형태일 때만 보조 추출, 그 외 0
+ */
+export function parseNationalTeamBonusDays(rawVal: any): number {
+  if (rawVal === undefined || rawVal === null || rawVal === "") return 0;
+
+  if (typeof rawVal === "number") {
+    return !isNaN(rawVal) && rawVal > 0 ? Math.floor(rawVal) : 0;
+  }
+
+  const str = String(rawVal).trim();
+  if (!str) return 0;
+
+  const regex = /(\d+)\s*\(/g;
+  let match: RegExpExecArray | null;
+  let sum = 0;
+  let hasParenMatch = false;
+
+  while ((match = regex.exec(str)) !== null) {
+    const num = parseInt(match[1], 10);
+    if (!isNaN(num) && num > 0) {
+      sum += num;
+      hasParenMatch = true;
+    }
+  }
+
+  if (hasParenMatch) {
+    return sum;
+  }
+
+  // 예외 처리: 괄호 패턴이 없고 순수 숫자("10") 또는 "10일" 형태인 경우에만 보조 추출
+  const pureMatch = str.match(/^(\d+)\s*일?$/);
+  if (pureMatch) {
+    const num = parseInt(pureMatch[1], 10);
+    return !isNaN(num) && num > 0 ? num : 0;
+  }
+
+  return 0;
+}
+
+/**
+ * 구글 시트(Roster_History_DB) 전체 행(E열 대표팀 포함)을 실시간 조회하여
+ * 브라우저 메모리 캐시(rosterHistorySheetCache)를 갱신하는 함수
+ * - 1순위: /api/db/proxy-gas?sheetName=Roster_History_DB&t=...
+ * - 2순위 (실패 또는 대표팀 컬럼 누락 시 fallback): ${GAS_DB_URL}?sheetName=Roster_History_DB&t=...
+ */
+export async function syncRosterHistoryCacheFromServer(): Promise<boolean> {
+  const timestamp = Date.now();
+  const isBrowser = typeof window !== "undefined";
+  const proxyUrl = isBrowser
+    ? `/api/db/proxy-gas?sheetName=Roster_History_DB&t=${timestamp}`
+    : `http://localhost:3000/api/db/proxy-gas?sheetName=Roster_History_DB&t=${timestamp}`;
+  const directUrl = `${GAS_DB_URL}?sheetName=Roster_History_DB&t=${timestamp}`;
+
+  const urls = [proxyUrl, directUrl];
+  let bestList: any[] = [];
+
+  const hasNationalTeamColumn = (rows: any[]): boolean =>
+    rows.some(
+      (r) =>
+        r &&
+        typeof r === "object" &&
+        ("대표팀" in r ||
+          "국가대표" in r ||
+          "대표팀 포상일수" in r ||
+          "대표팀_포상일수" in r)
+    );
+
+  for (const url of urls) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 12000);
+      const res = await fetch(url, { signal: controller.signal });
+      clearTimeout(timeoutId);
+
+      if (!res.ok) continue;
+
+      const rawText = (await res.text()).trim();
+      if (!rawText.startsWith("{") && !rawText.startsWith("[")) continue;
+
+      const data = JSON.parse(rawText);
+      let rows: any[] = [];
+      if (Array.isArray(data)) {
+        rows = data;
+      } else if (Array.isArray(data?.data)) {
+        rows = data.data;
+      }
+
+      if (rows.length > 0) {
+        bestList = rows;
+        // E열(대표팀) 데이터가 포함된 실시간 응답이면 즉시 확정, 아니면 다음 URL(GAS 직접 조회)도 시도
+        if (hasNationalTeamColumn(rows)) {
+          break;
+        }
+      }
+    } catch (_) {
+      // 다음 fallback URL 시도
+    }
+  }
+
+  if (bestList.length > 0) {
+    rosterHistorySheetCache = bestList;
+    rosterHistoryCacheTime = Date.now();
+    if (isBrowser) {
+      window.dispatchEvent(new Event("kbo_roster_history_updated"));
+    }
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * KBO 공식 FA 등록일수 규약에 따라 Roster_History_DB 시트 데이터
+ * (연도별 D열 선수 등록일수 + E열 대표팀 포상일수)로 선수의 FA 인정 연차 및 잔여 일수를 정밀 계산하는 함수
+ * - 연도별 (D열 + E열) 합계 >= 145일: 1시즌 인정 (145일 초과분 소멸)
+ * - 0 < 연도별 (D열 + E열) 합계 < 145일: 잔여 일수 별도 합산 후 145일로 나누어 추가 시즌/잔여일 산출
+ * - Roster_History_DB에 해당 선수 기록이 아예 없을 때만 null 반환 (호출부에서 기존 parseServiceTime으로 fallback)
+ */
+export function calculateKboFaServiceTimeFromDbSync(
+  name: string,
+  team?: string,
+  playerId?: string | number
+): KboFaServiceTimeResult | null {
+  const DAYS_PER_SEASON = 145;
+  const cleanName = (name || "").trim();
+  const profile = findPlayerProfileInDbSync(cleanName, team, playerId);
+
+  let targetPid = profile?.playerId || "";
+  if (!targetPid && playerId !== undefined && playerId !== null) {
+    const rawPid = String(playerId).trim().replace(/\.0$/, "");
+    if (/^\d+$/.test(rawPid)) {
+      targetPid = rawPid;
+    }
+  }
+
+  if (!targetPid || rosterHistorySheetCache.length === 0) {
+    return null;
+  }
+
+  // 연도별 (D열 선수 등록일수 + E열 대표팀 포상일수) 합산 (시즌 중 이적 등으로 동일 연도 복수 행 존재 대비)
+  const seasonDaysMap = new Map<number, number>();
+  let matchedRowCount = 0;
+  let totalNationalTeamBonusDays = 0;
+
+  for (const row of rosterHistorySheetCache) {
+    if (!row || typeof row !== "object") continue;
+    const rPidRaw = getValue(row, ["playerId", "player_id", "playerid", "선수ID", "ID", "id"]);
+    const rPid = rPidRaw !== undefined && rPidRaw !== null ? String(rPidRaw).trim().replace(/\.0$/, "") : "";
+    if (!rPid || (rPid !== targetPid && parseInt(rPid, 10) !== parseInt(targetPid, 10))) continue;
+
+    const yRaw = getValue(row, ["연도", "시즌", "year", "Year", "season"]);
+    const year = typeof yRaw === "number" ? yRaw : parseInt(String(yRaw || "").replace(/[^0-9]/g, ""), 10);
+    if (!year || isNaN(year) || year < 1982) continue;
+
+    matchedRowCount++;
+    const daysRaw = getValue(row, ["선수 등록일수", "선수_등록일수", "등록일수", "days", "serviceDays"]);
+    const parsedDays = typeof daysRaw === "number"
+      ? daysRaw
+      : parseFloat(String(daysRaw ?? "").replace(/[^0-9.-]/g, ""));
+    const validDays = !isNaN(parsedDays) && parsedDays > 0 ? Math.floor(parsedDays) : 0;
+
+    const ntRaw = getValue(row, ["대표팀", "국가대표", "대표팀 포상일수", "대표팀_포상일수", "포상일수", "nationalTeam"]);
+    const bonusDays = parseNationalTeamBonusDays(ntRaw);
+    totalNationalTeamBonusDays += bonusDays;
+
+    seasonDaysMap.set(year, (seasonDaysMap.get(year) || 0) + validDays + bonusDays);
+  }
+
+  if (matchedRowCount === 0 || seasonDaysMap.size === 0) {
+    return null;
+  }
+
+  let fullSeasons = 0;
+  let partialDaysSum = 0;
+  let totalRawDays = 0;
+
+  for (const seasonDays of seasonDaysMap.values()) {
+    totalRawDays += seasonDays;
+    if (seasonDays >= DAYS_PER_SEASON) {
+      fullSeasons += 1;
+    } else if (seasonDays > 0) {
+      partialDaysSum += seasonDays;
+    }
+  }
+
+  const extraSeasons = Math.floor(partialDaysSum / DAYS_PER_SEASON);
+  const remainDays = partialDaysSum % DAYS_PER_SEASON;
+  const totalSeasons = fullSeasons + extraSeasons;
+
+  let display = "";
+  if (totalSeasons > 0 && remainDays > 0) {
+    display = `${totalSeasons}년 ${remainDays}일`;
+  } else if (totalSeasons > 0 && remainDays === 0) {
+    display = `${totalSeasons}년`;
+  } else {
+    display = `${remainDays}일`;
+  }
+
+  const formatted =
+    totalSeasons > 0
+      ? `${display} (${totalRawDays.toLocaleString()}일)`
+      : `${remainDays}일`;
+
+  return {
+    playerId: targetPid,
+    fullSeasons,
+    partialDaysSum,
+    extraSeasons,
+    seasons: totalSeasons,
+    remainDays,
+    totalRawDays,
+    nationalTeamBonusDays: totalNationalTeamBonusDays,
+    display,
+    formatted
+  };
+}
+
 /**
  * Profile_DB 및 구단 로스터 캐시에서 선수명(name)으로 고유 숫자형 playerId(A열)를 찾아내는 헬퍼 함수
  */
@@ -2818,14 +3070,21 @@ export function mapRawToPlayer(raw: any, index: number = 0): Player | null {
   const age = parsePlayerAge(raw.age ?? raw["나이"] ?? 27);
   const salaryCurrent = parsePlayerSalary(raw.salaryCurrent ?? raw["현재 연봉"] ?? raw["현재연봉"] ?? raw["연봉"] ?? raw.salary);
   const draftInfo = parseDraftYear(raw.draftYear ?? raw["입단 연도"] ?? raw["입단연도"]);
+  const rawPidEarly = getValue(raw, ["playerId", "player_id", "선수ID", "id", "ID"]);
+  const cleanPidEarly = rawPidEarly !== undefined && rawPidEarly !== null ? String(rawPidEarly).trim().replace(/\.0$/, "") : "";
+  const validPidEarly = /^\d+$/.test(cleanPidEarly) ? cleanPidEarly : undefined;
+
   const rawService = raw.serviceTime ?? raw["등록일수"] ?? raw["총등록일수"] ?? "";
-  const serviceTime = parseServiceTime(rawService);
+  const kboFaService = calculateKboFaServiceTimeFromDbSync(cleanName, String(team).trim(), validPidEarly);
+  const serviceTime = kboFaService ? kboFaService.formatted : parseServiceTime(rawService);
 
   const meta = KBO_AGENCY_DB_METADATA[cleanName];
   const finalDraftYear = draftInfo.draftYear > 0 ? draftInfo.draftYear : (meta?.draftYear || 0);
-  const finalServiceTime = (serviceTime && serviceTime !== "0일" && serviceTime !== "1년 0일" && serviceTime !== "-")
-    ? serviceTime
-    : (meta?.serviceTime || serviceTime || "-");
+  const finalServiceTime = kboFaService
+    ? kboFaService.formatted
+    : ((serviceTime && serviceTime !== "0일" && serviceTime !== "1년 0일" && serviceTime !== "-")
+      ? serviceTime
+      : (meta?.serviceTime || serviceTime || "-"));
 
   let stats: PlayerStat[] = [];
   if (Array.isArray(raw.stats) && raw.stats.length > 0) {
