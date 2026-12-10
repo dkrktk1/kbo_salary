@@ -412,6 +412,12 @@ export default function Home() {
     let savedDbCount = 0;
 
     try {
+      // 0) Roster_History_DB(E열 대표팀 포상일수 포함) 및 Profile_DB 최신 캐시 동기화
+      const historySynced = await syncRosterHistoryCacheFromServer();
+      if (historySynced) {
+        setRosterSyncVersion((v) => v + 1);
+      }
+
       // 1) App_data_DB (에이전시 소속 선수 DB) 최신 데이터 일괄 fetch
       const appDataMap = new Map<string, Player>();
       try {

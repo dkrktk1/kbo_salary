@@ -9,6 +9,7 @@ import kboRosterDbSnapshot from "./kboRosterDbSnapshot.json";
 
 // 환경변수(import.meta.env) 없이 직접 하드코딩된 구글 Apps Script Web App URL
 export const GAS_DB_URL = "https://script.google.com/macros/s/AKfycbzuv-TBMbIKSM0gUPrb3d99kG82BWvKTXrrdOyQhlYvWf1QKOG5dsNNC5xFM74c/exec";
+export const ROSTER_HISTORY_GAS_URL = "https://script.google.com/macros/s/AKfycbwIEV4oO-yUBmMSgBTwppk5Sa9QCA66gNPDAV7uhdDkyeNGyL4SjE-Pw-tRYCZxuy3skw/exec";
 
 export interface DbRawPlayerRecord {
   playerId?: string | number;
@@ -2482,75 +2483,64 @@ export function parseNationalTeamBonusDays(rawVal: any): number {
 }
 
 /**
- * 구글 시트(Roster_History_DB) 전체 행(E열 대표팀 포함)을 실시간 조회하여
- * 브라우저 메모리 캐시(rosterHistorySheetCache)를 갱신하는 함수
- * - 1순위: /api/db/proxy-gas?sheetName=Roster_History_DB&t=...
- * - 2순위 (실패 또는 대표팀 컬럼 누락 시 fallback): ${GAS_DB_URL}?sheetName=Roster_History_DB&t=...
+ * 구글 시트(Roster_History_DB, Profile_DB) 최신 데이터(E열 대표팀 포함)를
+ * ROSTER_HISTORY_GAS_URL에서 직접 실시간 조회하여 메모리 캐시(rosterHistorySheetCache, profileDbRowsCache)를 갱신하는 함수
+ * - GitHub Pages 등 정적 호스팅 환경에서도 /api 프록시 없이 동작하도록 직접 호출을 1순위로 사용
  */
 export async function syncRosterHistoryCacheFromServer(): Promise<boolean> {
   const timestamp = Date.now();
   const isBrowser = typeof window !== "undefined";
-  const proxyUrl = isBrowser
-    ? `/api/db/proxy-gas?sheetName=Roster_History_DB&t=${timestamp}`
-    : `http://localhost:3000/api/db/proxy-gas?sheetName=Roster_History_DB&t=${timestamp}`;
-  const directUrl = `${GAS_DB_URL}?sheetName=Roster_History_DB&t=${timestamp}`;
 
-  const urls = [proxyUrl, directUrl];
-  let bestList: any[] = [];
-
-  const hasNationalTeamColumn = (rows: any[]): boolean =>
-    rows.some(
-      (r) =>
-        r &&
-        typeof r === "object" &&
-        ("대표팀" in r ||
-          "국가대표" in r ||
-          "대표팀 포상일수" in r ||
-          "대표팀_포상일수" in r)
-    );
-
-  for (const url of urls) {
+  const fetchSheetRowsDirect = async (sheetName: string): Promise<any[] | null> => {
+    const url = `${ROSTER_HISTORY_GAS_URL}?sheetName=${encodeURIComponent(sheetName)}&t=${timestamp}`;
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 12000);
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
       const res = await fetch(url, { signal: controller.signal });
       clearTimeout(timeoutId);
 
-      if (!res.ok) continue;
+      if (!res.ok) return null;
 
       const rawText = (await res.text()).trim();
-      if (!rawText.startsWith("{") && !rawText.startsWith("[")) continue;
+      if (!rawText.startsWith("{") && !rawText.startsWith("[")) return null;
 
-      const data = JSON.parse(rawText);
-      let rows: any[] = [];
-      if (Array.isArray(data)) {
-        rows = data;
-      } else if (Array.isArray(data?.data)) {
-        rows = data.data;
-      }
+      const parsed = JSON.parse(rawText);
+      const rows = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.data)
+        ? parsed.data
+        : null;
 
-      if (rows.length > 0) {
-        bestList = rows;
-        // E열(대표팀) 데이터가 포함된 실시간 응답이면 즉시 확정, 아니면 다음 URL(GAS 직접 조회)도 시도
-        if (hasNationalTeamColumn(rows)) {
-          break;
-        }
-      }
+      return rows && rows.length > 0 ? rows : null;
     } catch (_) {
-      // 다음 fallback URL 시도
+      return null;
     }
-  }
+  };
 
-  if (bestList.length > 0) {
-    rosterHistorySheetCache = bestList;
+  const [rosterRows, profileRows] = await Promise.all([
+    fetchSheetRowsDirect("Roster_History_DB"),
+    fetchSheetRowsDirect("Profile_DB"),
+  ]);
+
+  let updated = false;
+
+  if (rosterRows && rosterRows.length > 0) {
+    rosterHistorySheetCache = rosterRows;
     rosterHistoryCacheTime = Date.now();
-    if (isBrowser) {
-      window.dispatchEvent(new Event("kbo_roster_history_updated"));
-    }
-    return true;
+    updated = true;
   }
 
-  return false;
+  if (profileRows && profileRows.length > 0) {
+    profileDbRowsCache = profileRows;
+    profileCacheLoaded = true;
+    updated = true;
+  }
+
+  if (updated && isBrowser) {
+    window.dispatchEvent(new Event("kbo_roster_history_updated"));
+  }
+
+  return updated;
 }
 
 /**
