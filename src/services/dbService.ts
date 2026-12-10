@@ -257,37 +257,111 @@ export function normalizeKboTeamName(name: string | undefined | null): string {
   return s.replace(/(트윈스|위즈|랜더스|다이노스|베어스|타이거즈|라이온즈|히어로즈|이글스|자이언츠)/g, "").trim();
 }
 
+// 💡 ROSTER_HISTORY_GAS_URL 시트별 메모리 캐시 및 동시 요청 중복 제거(in-flight deduplication)
+const GAS_SHEET_CACHE_TTL_MS = 5 * 60 * 1000; // 5분
+const gasSheetCache = new Map<string, { rows: any[]; fetchedAt: number }>();
+const gasSheetInFlight = new Map<string, Promise<any[]>>();
+
+/**
+ * 유효한 구글 Apps Script 웹 앱(ROSTER_HISTORY_GAS_URL)에서 지정한 시트 전체 행을 직접 조회 (GitHub Pages 정적 환경 호환)
+ * - 동일 시트에 대한 중복 네트워크 요청을 방지하고 메모리 캐시로 빠른 응답 제공
+ */
+export async function fetchGasSheetRows(
+  sheetName: string,
+  options?: { forceRefresh?: boolean; ttlMs?: number; timeoutMs?: number }
+): Promise<any[]> {
+  const cleanSheet = (sheetName || "").trim();
+  if (!cleanSheet) return [];
+
+  const forceRefresh = options?.forceRefresh === true;
+  const defaultTtl = cleanSheet === "Stat_Master_DB" ? 30 * 60 * 1000 : GAS_SHEET_CACHE_TTL_MS;
+  const ttlMs = options?.ttlMs ?? defaultTtl;
+  const timeoutMs = options?.timeoutMs ?? 60000;
+
+  if (!forceRefresh) {
+    const cached = gasSheetCache.get(cleanSheet);
+    if (cached && cached.rows.length > 0 && Date.now() - cached.fetchedAt < ttlMs) {
+      return cached.rows;
+    }
+    const existingFlight = gasSheetInFlight.get(cleanSheet);
+    if (existingFlight) {
+      return existingFlight;
+    }
+  }
+
+  const requestPromise = (async (): Promise<any[]> => {
+    const url = `${ROSTER_HISTORY_GAS_URL}?sheetName=${encodeURIComponent(cleanSheet)}&t=${Date.now()}`;
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+      const res = await fetch(url, { signal: controller.signal });
+      clearTimeout(timeoutId);
+
+      if (!res.ok) return [];
+
+      const rawText = (await res.text()).trim();
+      if (!rawText.startsWith("{") && !rawText.startsWith("[")) return [];
+
+      const parsed = JSON.parse(rawText);
+      if (parsed && !Array.isArray(parsed) && parsed.status === "error") {
+        return [];
+      }
+
+      const rows = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.data)
+        ? parsed.data
+        : Array.isArray(parsed?.records)
+        ? parsed.records
+        : Array.isArray(parsed?.players)
+        ? parsed.players
+        : [];
+
+      if (rows.length > 0) {
+        gasSheetCache.set(cleanSheet, { rows, fetchedAt: Date.now() });
+
+        // Roster_History_DB / Profile_DB 모듈 캐시 자동 동기화
+        if (cleanSheet === "Roster_History_DB") {
+          rosterHistorySheetCache = rows;
+          rosterHistoryCacheTime = Date.now();
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new Event("kbo_roster_history_updated"));
+          }
+        } else if (cleanSheet === "Profile_DB") {
+          profileDbRowsCache = rows;
+          profileCacheLoaded = true;
+        }
+      }
+
+      return rows;
+    } catch (err) {
+      console.warn(`[${cleanSheet}] ROSTER_HISTORY_GAS_URL 조회 실패:`, err);
+      const fallbackCached = gasSheetCache.get(cleanSheet);
+      return fallbackCached ? fallbackCached.rows : [];
+    } finally {
+      gasSheetInFlight.delete(cleanSheet);
+    }
+  })();
+
+  if (!forceRefresh) {
+    gasSheetInFlight.set(cleanSheet, requestPromise);
+  }
+
+  return requestPromise;
+}
+
+/**
+ * 구글 스프레드시트(Sample_Player_DB)에서 가상/샘플 선수 목록 직접 조회
+ */
+export async function fetchSamplePlayersFromDatabase(forceRefresh: boolean = false): Promise<any[]> {
+  return fetchGasSheetRows("Sample_Player_DB", { forceRefresh, ttlMs: 30 * 1000 });
+}
+
 /**
  * 구글 스프레드시트(Team_Weight_DB)에서 10개 구단 머신러닝 가중치 데이터 로드
  */
 export async function fetchTeamWeightsFromDatabase(): Promise<Record<string, TeamMLWeight>> {
-  const timestamp = Date.now();
-  let rawList: any[] = [];
-  
-  const isBrowser = typeof window !== "undefined";
-  const proxyUrl = isBrowser ? `/api/db/proxy-gas?sheetName=Team_Weight_DB&t=${timestamp}` : `http://localhost:3000/api/db/proxy-gas?sheetName=Team_Weight_DB&t=${timestamp}`;
-  const directUrl = `${GAS_DB_URL}?sheetName=Team_Weight_DB&t=${timestamp}`;
-
-  const urls = [proxyUrl, directUrl];
-
-  for (const url of urls) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) {
-        const data = await res.json();
-        // 💡 승현님이 확인해주신 {"status":"success", "data": [...]} 구조 완벽 대응
-        if (data?.status === "success" && Array.isArray(data?.data)) {
-          rawList = data.data;
-          break;
-        } else if (Array.isArray(data)) {
-          rawList = data;
-          break;
-        }
-      }
-    } catch (e) {
-      console.warn(`[Team_Weight_DB] URL 통신 실패: ${url}`);
-    }
-  }
+  const rawList = await fetchGasSheetRows("Team_Weight_DB");
 
   const result: Record<string, TeamMLWeight> = {};
 
@@ -751,11 +825,11 @@ export function extractWlsFromObject(obj: any): string | undefined {
   ]);
   if (directVal) return String(directVal).trim();
 
-  // 개별 키 조합 시도
+  // 개별 키 조합 시도 (Stat_Master_DB에서 H는 피안타/안타, 홀드는 HLD, 세이브는 SV)
   const w = getValue(obj, ["승", "승리", "W", "wins", "win"]);
   const l = getValue(obj, ["패", "패전", "L", "losses", "loss"]);
-  const h = getValue(obj, ["홀드", "홀", "H", "holds", "hold"]);
-  const s = getValue(obj, ["세이브", "세", "S", "saves", "save"]);
+  const h = getValue(obj, ["홀드", "홀", "HLD", "hld", "holds", "hold"]);
+  const s = getValue(obj, ["세이브", "세", "SV", "sv", "saves", "save", "S"]);
 
   const parts: string[] = [];
   if (w !== undefined && w !== null && w !== "" && w !== "-") parts.push(`${w}승`);
@@ -916,6 +990,42 @@ function extractRecordsFromResponse(j: any, trimmedName: string, targetTeam?: st
 }
 
 /**
+ * 야구 이닝 문자열/숫자("917 1/3", "201 2/3", "150.1", 41 등)를 실수 이닝으로 변환하는 헬퍼
+ */
+function parseInningsNumeric(raw: any): number {
+  if (raw === undefined || raw === null || raw === "" || raw === "-") return 0;
+  if (typeof raw === "number") {
+    if (isNaN(raw) || raw <= 0) return 0;
+    const whole = Math.floor(raw);
+    const dec = Math.round((raw - whole) * 10);
+    if (Math.abs((raw - whole) - 0.1) < 0.001) return whole + 1 / 3;
+    if (Math.abs((raw - whole) - 0.2) < 0.001) return whole + 2 / 3;
+    if (dec === 1 || dec === 2) return whole + dec / 3;
+    return raw;
+  }
+  const str = String(raw).trim();
+  const fracMatch = str.match(/^(\d+)\s+(\d+)\s*\/\s*(\d+)$/);
+  if (fracMatch) {
+    const whole = parseInt(fracMatch[1], 10);
+    const num = parseInt(fracMatch[2], 10);
+    const den = parseInt(fracMatch[3], 10);
+    return den > 0 ? whole + num / den : whole;
+  }
+  const onlyFracMatch = str.match(/^(\d+)\s*\/\s*(\d+)$/);
+  if (onlyFracMatch) {
+    const num = parseInt(onlyFracMatch[1], 10);
+    const den = parseInt(onlyFracMatch[2], 10);
+    return den > 0 ? num / den : 0;
+  }
+  const dotMatch = str.match(/^(\d+)\.([12])$/);
+  if (dotMatch) {
+    return parseInt(dotMatch[1], 10) + parseInt(dotMatch[2], 10) / 3;
+  }
+  const parsed = parseFloat(str.replace(/[^0-9.]/g, ""));
+  return !isNaN(parsed) && parsed > 0 ? parsed : 0;
+}
+
+/**
  * 특정 연도의 여러 부문 레코드(타자, 수비, 주루, 투수 등)를 하나의 완전한 단일 레코드로 안전하게 병합
  */
 export function mergeRawRecordsForYear(records: DbRawPlayerRecord[], year: number, name: string): DbRawPlayerRecord | null {
@@ -932,34 +1042,117 @@ export function mergeRawRecordsForYear(records: DbRawPlayerRecord[], year: numbe
     연도: year
   };
 
-  matchRecs.forEach((r) => {
+  // 타자/투수 본 기록을 먼저 처리하고, 수비/주루 기록을 보강하도록 정렬
+  const categoryOrder = (rec: DbRawPlayerRecord): number => {
+    const cat = String(getValue(rec, ["부문", "구분", "category", "type"]) || "").trim();
+    if (cat.includes("타자") || cat.includes("타격")) return 1;
+    if (cat.includes("투수")) return 1;
+    if (cat.includes("수비")) return 2;
+    if (cat.includes("주루")) return 3;
+    return 4;
+  };
+  const sortedRecs = [...matchRecs].sort((a, b) => categoryOrder(a) - categoryOrder(b));
+
+  // 수비 레코드가 포지션별로 여러 행일 수 있으므로 이닝 가중 집계 준비
+  let totalDefIp = 0;
+  let totalPb = 0;
+  let hasPb = false;
+  let totalPo = 0;
+  let totalA = 0;
+  let hasPoOrA = false;
+  let primaryDefPos = "";
+  let primaryDefIp = -1;
+
+  sortedRecs.forEach((r) => {
     const category = String(getValue(r, ["부문", "구분", "category", "type"]) || "").trim();
 
-    // 3. 투수 IP vs 수비 IP 충돌 예외 처리
     if (category.includes("수비")) {
-      merged.defenseRecord = r;
-      const defIp = getValue(r, ["IP", "수비이닝", "수비 이닝", "이닝"]);
-      if (defIp !== undefined && defIp !== null && defIp !== "" && defIp !== "-") {
-        merged.DEF_IP = defIp;
-        merged.IP = defIp; // 수비수/포수 기본 이닝
+      const defIpRaw = getValue(r, ["IP", "수비이닝", "수비 이닝", "이닝"]);
+      const defIpNum = parseInningsNumeric(defIpRaw);
+      if (defIpNum > primaryDefIp) {
+        primaryDefIp = defIpNum;
+        merged.defenseRecord = r;
+        const posVal = getValue(r, ["POS", "포지션", "position"]);
+        if (posVal) primaryDefPos = String(posVal).trim();
       }
+      totalDefIp += defIpNum;
+
+      if (defIpRaw !== undefined && defIpRaw !== null && defIpRaw !== "" && defIpRaw !== "-") {
+        if (!merged.DEF_IP || defIpNum >= primaryDefIp) {
+          merged.DEF_IP = defIpRaw;
+        }
+        if (!merged.PIT_IP && (!merged.IP || defIpNum >= primaryDefIp)) {
+          merged.IP = defIpRaw;
+        }
+      }
+
       const cs = extractCsFromObject(r);
       if (cs !== undefined) {
         merged["CS%"] = cs;
       }
-      const pb = getValue(r, ["PB/9", "Pass/9", "PASS/9", "BLK/9", "PB", "폭투포일"]);
-      if (pb !== undefined && pb !== null && pb !== "" && pb !== "-") {
-        merged["Pass/9"] = pb;
-        merged["PB/9"] = pb;
+
+      const explicitPb9 = getValue(r, ["PB/9", "Pass/9", "PASS/9", "BLK/9"]);
+      if (explicitPb9 !== undefined && explicitPb9 !== null && explicitPb9 !== "" && explicitPb9 !== "-") {
+        merged["Pass/9"] = explicitPb9;
+        merged["PB/9"] = explicitPb9;
+      } else {
+        const rawPb = getValue(r, ["PB", "폭투포일"]);
+        if (rawPb !== undefined && rawPb !== null && rawPb !== "" && rawPb !== "-") {
+          const pbNum = parseFloat(String(rawPb));
+          if (!isNaN(pbNum)) {
+            totalPb += pbNum;
+            hasPb = true;
+          }
+        }
+      }
+
+      const explicitRf9 = getValue(r, ["RF9", "rf9", "Rf9", "RF/9"]);
+      if (explicitRf9 !== undefined && explicitRf9 !== null && explicitRf9 !== "" && explicitRf9 !== "-") {
+        merged["RF9"] = explicitRf9;
+      } else {
+        const rawPo = getValue(r, ["PO", "자살"]);
+        const rawA = getValue(r, ["A", "보살"]);
+        if (rawPo !== undefined && rawPo !== null && rawPo !== "" && rawPo !== "-") {
+          const poNum = parseFloat(String(rawPo));
+          if (!isNaN(poNum)) {
+            totalPo += poNum;
+            hasPoOrA = true;
+          }
+        }
+        if (rawA !== undefined && rawA !== null && rawA !== "" && rawA !== "-") {
+          const aNum = parseFloat(String(rawA));
+          if (!isNaN(aNum)) {
+            totalA += aNum;
+            hasPoOrA = true;
+          }
+        }
       }
     } else if (category.includes("타자") || category.includes("타격")) {
       merged.batterRecord = r;
+      const isoVal = getValue(r, ["ISO", "ISOP", "iso", "Iso"]);
+      if (isoVal !== undefined && isoVal !== null && isoVal !== "" && isoVal !== "-") {
+        merged["ISO"] = isoVal;
+        merged["ISOP"] = isoVal;
+      } else {
+        const slg = parseFloat(String(getValue(r, ["SLG", "장타율"]) ?? ""));
+        const avg = parseFloat(String(getValue(r, ["AVG", "타율"]) ?? ""));
+        if (!isNaN(slg) && !isNaN(avg) && slg >= avg) {
+          const calcIso = Number((slg - avg).toFixed(3));
+          merged["ISO"] = calcIso;
+          merged["ISOP"] = calcIso;
+        }
+      }
     } else if (category.includes("투수")) {
       merged.pitcherRecord = r;
       const pitIp = getValue(r, ["IP", "투수이닝", "투수 이닝", "이닝"]);
       if (pitIp !== undefined && pitIp !== null && pitIp !== "" && pitIp !== "-") {
         merged.PIT_IP = pitIp;
-        if (!merged.DEF_IP) merged.IP = pitIp;
+        merged.IP = pitIp;
+        merged["이닝"] = pitIp;
+      }
+      const wlsVal = extractWlsFromObject(r);
+      if (wlsVal) {
+        merged["승/홀/세"] = wlsVal;
       }
     }
 
@@ -969,18 +1162,61 @@ export function mergeRawRecordsForYear(records: DbRawPlayerRecord[], year: numbe
       if (v !== undefined && v !== null && v !== "" && v !== "-") {
         if (merged[k] === undefined || merged[k] === null || merged[k] === "" || merged[k] === "-") {
           merged[k] = v;
-        } else if (category.includes("수비") && (k === "CS%" || k === "IP" || k === "PB" || k === "POS" || k === "PB/9" || k === "Pass/9")) {
+        } else if (
+          category.includes("수비") &&
+          (k === "CS%" || k === "PB" || k === "POS" || k === "PB/9" || k === "Pass/9" || k === "RF9" || (k === "IP" && !merged.PIT_IP))
+        ) {
+          merged[k] = v;
+        } else if (
+          (category.includes("타자") || category.includes("타격")) &&
+          (k === "AVG" || k === "OPS" || k === "HR" || k === "WAR" || k === "PA" || k === "G" || k === "wRC+" || k === "ISOP" || k === "ISO")
+        ) {
+          merged[k] = v;
+        } else if (
+          category.includes("투수") &&
+          (k === "ERA" || k === "WHIP" || k === "IP" || k === "WAR" || k === "G" || k === "W" || k === "L" || k === "SV" || k === "HLD")
+        ) {
           merged[k] = v;
         }
       }
     });
   });
 
+  // 수비 PB/9, RF9 산출 보강 (명시적 PB/9, RF9 컬럼이 없는 Stat_Master_DB 수비 행 대응)
+  if ((merged["PB/9"] === undefined || merged["PB/9"] === "") && hasPb && totalDefIp > 0) {
+    const calcPb9 = Number(((totalPb / totalDefIp) * 9).toFixed(2));
+    merged["PB/9"] = calcPb9;
+    merged["Pass/9"] = calcPb9;
+  }
+  if ((merged["RF9"] === undefined || merged["RF9"] === "") && hasPoOrA && totalDefIp > 0) {
+    merged["RF9"] = Number((((totalPo + totalA) / totalDefIp) * 9).toFixed(2));
+  }
+  if (merged["ISO"] === undefined && merged["ISOP"] !== undefined && merged["ISOP"] !== "") {
+    merged["ISO"] = merged["ISOP"];
+  }
+  if (primaryDefPos && (!merged["포지션"] || merged["포지션"] === "")) {
+    merged["포지션"] = primaryDefPos;
+  }
+
+  // 구단/팀/팀명 및 한글 별칭 키 동기화 (하위 컴포넌트 호환)
+  const resolvedTeam = merged["구단"] || merged["팀"] || merged["팀명"] || merged["team"];
+  if (resolvedTeam) {
+    merged["구단"] = resolvedTeam;
+    merged["팀"] = resolvedTeam;
+    if (!merged["팀명"]) merged["팀명"] = resolvedTeam;
+  }
+  if (merged["AVG"] !== undefined && merged["타율"] === undefined) merged["타율"] = merged["AVG"];
+  if (merged["HR"] !== undefined && merged["홈런"] === undefined) merged["홈런"] = merged["HR"];
+  if (merged["PA"] !== undefined && merged["타석"] === undefined) merged["타석"] = merged["PA"];
+  if (merged["G"] !== undefined && merged["경기"] === undefined) merged["경기"] = merged["G"];
+  if (merged["IP"] !== undefined && merged["이닝"] === undefined) merged["이닝"] = merged["IP"];
+
   return merged;
 }
 
 /**
- * 선수의 이름 및 소속 구단을 기준으로 구글 스프레드시트 DB (Stat_Master_DB 및 구단 로스터 시트)에서 성적 및 프로필 조회
+ * 선수의 이름 및 소속 구단을 기준으로 유효 GAS 엔드포인트(ROSTER_HISTORY_GAS_URL)의
+ * Stat_Master_DB, Profile_DB, Roster_History_DB 시트에서 연도별 성적·세부 스탯·프로필·연봉을 직접 조회
  */
 export async function fetchPlayerFromDatabase(playerName: string, teamName?: string): Promise<DbFetchResult> {
   const trimmedName = playerName.trim();
@@ -995,96 +1231,257 @@ export async function fetchPlayerFromDatabase(playerName: string, teamName?: str
     };
   }
 
-  // 1. 기본 API 호출 (이름 name 및 사용자가 선택한 소속 구단 team 파라미터 1순위 전송 + 타임스탬프 &t=)
-  // 환경 변수 없이 직접 배포된 구글 Apps Script Web App URL 하드코딩 적용
-  const GAS_URL = "https://script.google.com/macros/s/AKfycbzuv-TBMbIKSM0gUPrb3d99kG82BWvKTXrrdOyQhlYvWf1QKOG5dsNNC5xFM74c/exec";
-  const timestamp = new Date().getTime();
-  const isBrowser = typeof window !== "undefined";
-  const proxyBase = isBrowser ? "/api/db/proxy-gas" : "http://localhost:3000/api/db/proxy-gas";
+  // 1. ROSTER_HISTORY_GAS_URL에서 Stat_Master_DB, Profile_DB, Roster_History_DB 병렬 조회 (메모리 캐시 활용)
+  const [statMasterRows, profileRows, rosterHistoryRows] = await Promise.all([
+    fetchGasSheetRows("Stat_Master_DB"),
+    fetchGasSheetRows("Profile_DB"),
+    fetchGasSheetRows("Roster_History_DB"),
+  ]);
 
-  const candidateUrls = [
-    // 백엔드 프록시 (브라우저 CORS 완전 회피)
-    ...(targetTeam ? [`${proxyBase}?name=${encodeURIComponent(trimmedName)}&team=${encodeURIComponent(targetTeam)}&t=${timestamp}`] : []),
-    `${proxyBase}?name=${encodeURIComponent(trimmedName)}&t=${timestamp}`,
-    // 소속 구단(team)이 선택되어 있다면 name과 team을 직접 전송
-    ...(targetTeam ? [`https://script.google.com/macros/s/AKfycbzuv-TBMbIKSM0gUPrb3d99kG82BWvKTXrrdOyQhlYvWf1QKOG5dsNNC5xFM74c/exec?name=${encodeURIComponent(trimmedName)}&team=${encodeURIComponent(targetTeam)}&t=${timestamp}`] : []),
-    `https://script.google.com/macros/s/AKfycbzuv-TBMbIKSM0gUPrb3d99kG82BWvKTXrrdOyQhlYvWf1QKOG5dsNNC5xFM74c/exec?name=${encodeURIComponent(trimmedName)}&t=${timestamp}`,
-    `https://script.google.com/macros/s/AKfycbzuv-TBMbIKSM0gUPrb3d99kG82BWvKTXrrdOyQhlYvWf1QKOG5dsNNC5xFM74c/exec?name=${encodeURIComponent(trimmedName)}&sheet=Stat_Master_DB&t=${timestamp}`,
-    `https://script.google.com/macros/s/AKfycbzuv-TBMbIKSM0gUPrb3d99kG82BWvKTXrrdOyQhlYvWf1QKOG5dsNNC5xFM74c/exec?name=${encodeURIComponent(trimmedName)}&sheetName=Stat_Master_DB&t=${timestamp}`,
-    `https://script.google.com/macros/s/AKfycbzuv-TBMbIKSM0gUPrb3d99kG82BWvKTXrrdOyQhlYvWf1QKOG5dsNNC5xFM74c/exec?team=Stat_Master_DB&name=${encodeURIComponent(trimmedName)}&t=${timestamp}`,
-  ];
+  const effectiveProfileRows = profileRows.length > 0 ? profileRows : profileDbRowsCache;
+  const effectiveRosterRows = rosterHistoryRows.length > 0 ? rosterHistoryRows : rosterHistorySheetCache;
+  const normTargetTeam = targetTeam ? normalizeKboTeamName(targetTeam) : "";
 
-  let rawList: DbRawPlayerRecord[] = [];
-  let foundTeamName = targetTeam;
+  const cleanPidStr = (val: any): string =>
+    val !== undefined && val !== null ? String(val).trim().replace(/\.0$/, "") : "";
 
-  for (const url of candidateUrls) {
-    try {
-      console.log(`🌐 DB fetch 시도: ${url}`);
-      const res = await fetch(url);
-      if (res.ok) {
-        const j = await res.json();
-        const extracted = extractRecordsFromResponse(j, trimmedName, targetTeam);
-        if (extracted.records.length > 0) {
-          rawList = extracted.records;
-          if (extracted.resolvedTeam) foundTeamName = extracted.resolvedTeam;
-          break;
-        }
-      }
-    } catch (e) {
-      console.warn(`URL fetch 실패: ${url}`, e);
-    }
-  }
-
-  // 만약 못 찾았으면 모든 KBO 구단별 파라미터로도 검색
-  if (rawList.length === 0) {
-    const teamsToSearch: string[] = targetTeam
-      ? [targetTeam, ...ALL_KBO_TEAMS.filter((t) => t !== targetTeam)]
-      : ALL_KBO_TEAMS;
-
-    const searchPromises = teamsToSearch.map(async (t) => {
-      try {
-        const teamTimestamp = new Date().getTime();
-        const res = await fetch(`https://script.google.com/macros/s/AKfycbzuv-TBMbIKSM0gUPrb3d99kG82BWvKTXrrdOyQhlYvWf1QKOG5dsNNC5xFM74c/exec?name=${encodeURIComponent(trimmedName)}&team=${encodeURIComponent(t)}&t=${teamTimestamp}`);
-        if (!res.ok) return null;
-        const j = await res.json();
-        const extracted = extractRecordsFromResponse(j, trimmedName, t);
-        if (extracted.records.length > 0) {
-          return { team: extracted.resolvedTeam || t, list: extracted.records };
-        }
-        return null;
-      } catch {
-        return null;
-      }
-    });
-
-    const results = await Promise.all(searchPromises);
-    const found = results.find((r) => r !== null && r.list.length > 0);
-    if (found) {
-      rawList = found.list;
-      foundTeamName = found.team;
-    }
-  }
-
-  // 응답된 rawList에서 해당 선수와 일치하는 레코드 필터링
-  const matchedRecords = rawList.filter((r) => {
-    const rName = (r.선수명 || r.이름 || r.name || "").trim();
-    if (!rName) return true;
-    return rName === trimmedName || rName.includes(trimmedName) || trimmedName.includes(rName);
+  // 2. Profile_DB에서 선수명(+구단)으로 고유 playerId 및 프로필 탐색
+  const matchingProfiles = effectiveProfileRows.filter((row) => {
+    const rName = String(getValue(row, ["선수명", "이름", "name", "Name"]) || "").trim();
+    return rName === trimmedName;
   });
 
-  const finalRecords = matchedRecords.length > 0 ? matchedRecords : rawList;
+  const getLatestTeamForPid = (pid: string): string => {
+    if (!pid) return "";
+    const hist = effectiveRosterRows
+      .filter((r) => cleanPidStr(getValue(r, ["playerId", "id"])) === pid)
+      .sort((a, b) => Number(getValue(b, ["연도", "year"]) || 0) - Number(getValue(a, ["연도", "year"]) || 0));
+    if (hist.length > 0) {
+      const t = String(getValue(hist[0], ["팀", "구단", "team"]) || "").trim();
+      if (t) return normalizeKboTeamName(t);
+    }
+    const statRecs = statMasterRows
+      .filter((r) => cleanPidStr(getValue(r, ["playerId", "id"])) === pid)
+      .sort((a, b) => Number(getValue(b, ["연도", "시즌", "year"]) || 0) - Number(getValue(a, ["연도", "시즌", "year"]) || 0));
+    if (statRecs.length > 0) {
+      const t = String(getValue(statRecs[0], ["구단", "팀", "팀명", "team"]) || "").trim();
+      if (t) return normalizeKboTeamName(t);
+    }
+    return "";
+  };
+
+  let matchedProfile: any = null;
+  if (matchingProfiles.length === 1) {
+    matchedProfile = matchingProfiles[0];
+  } else if (matchingProfiles.length > 1) {
+    if (normTargetTeam) {
+      matchedProfile =
+        matchingProfiles.find((p) => {
+          const pid = cleanPidStr(getValue(p, ["playerId", "id"]));
+          const latestTeam = getLatestTeamForPid(pid);
+          const draftTeam = normalizeKboTeamName(String(getValue(p, ["입단년도", "입단 연도"]) || ""));
+          return latestTeam === normTargetTeam || draftTeam === normTargetTeam;
+        }) || matchingProfiles[0];
+    } else {
+      matchedProfile = matchingProfiles[0];
+    }
+  }
+
+  let targetPid = matchedProfile ? cleanPidStr(getValue(matchedProfile, ["playerId", "id"])) : "";
+
+  // 3. Stat_Master_DB에서 해당 선수의 모든 연도(2024, 2025, 2026 및 과거 시즌) 레코드 필터링
+  const exactNameStatRows = statMasterRows.filter((r) => {
+    const rName = String(getValue(r, ["선수명", "이름", "name"]) || "").trim();
+    return rName === trimmedName;
+  });
+
+  let matchedStatRows: any[] = [];
+  if (targetPid) {
+    matchedStatRows = statMasterRows.filter((r) => {
+      const rPid = cleanPidStr(getValue(r, ["playerId", "id"]));
+      if (rPid && rPid === targetPid) return true;
+      const rName = String(getValue(r, ["선수명", "이름", "name"]) || "").trim();
+      if (!rPid && rName === trimmedName) {
+        if (!normTargetTeam) return true;
+        const rTeam = normalizeKboTeamName(String(getValue(r, ["구단", "팀", "팀명", "team"]) || ""));
+        return !rTeam || rTeam === normTargetTeam;
+      }
+      return false;
+    });
+  }
+
+  if (matchedStatRows.length === 0 && exactNameStatRows.length > 0) {
+    if (normTargetTeam) {
+      // 1순위: 선택 구단과 일치하는 선수(또는 동명이인 중 해당 구단 소속 playerId)
+      const teamFiltered = exactNameStatRows.filter((r) => {
+        const rTeam = normalizeKboTeamName(String(getValue(r, ["구단", "팀", "팀명", "team"]) || ""));
+        return rTeam === normTargetTeam;
+      });
+      if (teamFiltered.length > 0) {
+        const teamPid = cleanPidStr(getValue(teamFiltered[0], ["playerId", "id"]));
+        if (teamPid) {
+          targetPid = teamPid;
+          // 이적 선수의 과거 시즌 기록도 모두 포함되도록 해당 playerId 전체 레코드 수집
+          matchedStatRows = exactNameStatRows.filter(
+            (r) => cleanPidStr(getValue(r, ["playerId", "id"])) === teamPid
+          );
+        } else {
+          matchedStatRows = teamFiltered;
+        }
+      } else {
+        // 구단별 검색 fallback: 선택 구단에서 못 찾으면 전체 KBO 구단 기록으로 자동 fallback
+        const firstPid = cleanPidStr(getValue(exactNameStatRows[0], ["playerId", "id"]));
+        if (firstPid) {
+          targetPid = firstPid;
+          matchedStatRows = exactNameStatRows.filter(
+            (r) => cleanPidStr(getValue(r, ["playerId", "id"])) === firstPid
+          );
+        } else {
+          matchedStatRows = exactNameStatRows;
+        }
+      }
+    } else {
+      const firstPid = cleanPidStr(getValue(exactNameStatRows[0], ["playerId", "id"]));
+      if (firstPid) {
+        targetPid = firstPid;
+        matchedStatRows = exactNameStatRows.filter(
+          (r) => cleanPidStr(getValue(r, ["playerId", "id"])) === firstPid
+        );
+      } else {
+        matchedStatRows = exactNameStatRows;
+      }
+    }
+  }
+
+  // 부분 일치 fallback (정확한 이름 매칭 실패 시)
+  if (matchedStatRows.length === 0 && !matchedProfile) {
+    const partialRows = statMasterRows.filter((r) => {
+      const rName = String(getValue(r, ["선수명", "이름", "name"]) || "").trim();
+      return rName && (rName.includes(trimmedName) || trimmedName.includes(rName));
+    });
+    if (partialRows.length > 0) {
+      const chosenRow = normTargetTeam
+        ? partialRows.find((r) => normalizeKboTeamName(String(getValue(r, ["구단", "팀", "팀명"]) || "")) === normTargetTeam) || partialRows[0]
+        : partialRows[0];
+      const partialPid = cleanPidStr(getValue(chosenRow, ["playerId", "id"]));
+      if (partialPid) {
+        targetPid = partialPid;
+        matchedStatRows = partialRows.filter((r) => cleanPidStr(getValue(r, ["playerId", "id"])) === partialPid);
+      } else {
+        matchedStatRows = partialRows;
+      }
+    }
+  }
+
+  if (!matchedProfile && targetPid) {
+    matchedProfile = effectiveProfileRows.find(
+      (p) => cleanPidStr(getValue(p, ["playerId", "id"])) === targetPid
+    ) || null;
+  }
+
+  // 4. Roster_History_DB 및 Profile_DB 연봉·소속팀·메타데이터 결합
+  const salaryByYear = getPlayerSalaryHistoryFromDbSync(trimmedName, targetTeam, targetPid).salaries;
+  const profileSalaryRaw = matchedProfile ? getValue(matchedProfile, ["연봉", "현재 연봉", "현재연봉"]) : undefined;
+  const profilePosition = matchedProfile ? String(getValue(matchedProfile, ["포지션", "position"]) || "").trim() : "";
+  const profileBirth = matchedProfile ? getValue(matchedProfile, ["생년월일", "나이", "age"]) : undefined;
+  const profileAge = parsePlayerAge(profileBirth);
+  const profileDraftYear = matchedProfile ? getValue(matchedProfile, ["입단년도", "입단 연도"]) : undefined;
+  const profileDraftRank = matchedProfile ? getValue(matchedProfile, ["지명순위", "지명 순위"]) : undefined;
+  const profilePhys = matchedProfile ? getValue(matchedProfile, ["신장/체중"]) : undefined;
+  const profileServiceDays = matchedProfile ? getValue(matchedProfile, ["총_등록일수", "등록일수"]) : undefined;
+
+  const latestKnownTeamShort = getLatestTeamForPid(targetPid) ||
+    normalizeKboTeamName(String(matchedStatRows[matchedStatRows.length - 1]?.["구단"] || matchedStatRows[matchedStatRows.length - 1]?.["팀명"] || "")) ||
+    normTargetTeam;
+  const resolvedTeamFull = KBO_FULL_TEAMS[latestKnownTeamShort] || latestKnownTeamShort || targetTeam || "롯데 자이언츠";
+
+  const kboFaService = calculateKboFaServiceTimeFromDbSync(trimmedName, resolvedTeamFull, targetPid);
+  const resolvedServiceStr = kboFaService ? kboFaService.formatted : parseServiceTime(profileServiceDays);
+
+  const enrichedRecords: DbRawPlayerRecord[] = matchedStatRows.map((row) => {
+    const yRaw = getValue(row, ["연도", "시즌", "year", "Year"]);
+    const yNum = typeof yRaw === "number" ? yRaw : parseInt(String(yRaw || "").replace(/[^0-9]/g, ""), 10);
+    const rowTeam = String(getValue(row, ["구단", "팀", "팀명", "team"]) || "").trim() || resolvedTeamFull;
+    const rowPos = String(getValue(row, ["포지션", "POS", "position"]) || "").trim() || profilePosition;
+    const rowSal = !isNaN(yNum) && salaryByYear[yNum]
+      ? salaryByYear[yNum]
+      : (yNum === 2026 ? profileSalaryRaw : undefined);
+
+    return {
+      ...row,
+      ...(targetPid ? { playerId: targetPid } : {}),
+      선수명: String(getValue(row, ["선수명", "이름", "name"]) || trimmedName).trim(),
+      구단: rowTeam,
+      팀: rowTeam,
+      팀명: String(getValue(row, ["팀명", "구단", "팀"]) || rowTeam).trim(),
+      ...(rowPos ? { 포지션: rowPos } : {}),
+      ...(profileAge > 0 ? { 나이: profileAge } : {}),
+      ...(profileBirth ? { 생년월일: profileBirth } : {}),
+      ...(profileDraftYear ? { 입단년도: profileDraftYear, "입단 연도": profileDraftYear } : {}),
+      ...(profileDraftRank ? { 지명순위: profileDraftRank } : {}),
+      ...(profilePhys ? { "신장/체중": profilePhys } : {}),
+      ...(resolvedServiceStr ? { 등록일수: resolvedServiceStr } : {}),
+      ...(profileSalaryRaw !== undefined ? { "현재 연봉": profileSalaryRaw } : {}),
+      ...(rowSal !== undefined ? { 연봉: rowSal } : {}),
+    };
+  });
+
+  // Stat_Master_DB에는 아직 없지만 Profile_DB에 존재하는 선수(신인/재활 등)도 안전하게 반환
+  if (enrichedRecords.length === 0 && matchedProfile) {
+    enrichedRecords.push({
+      ...matchedProfile,
+      playerId: targetPid,
+      선수명: String(getValue(matchedProfile, ["선수명", "이름"]) || trimmedName).trim(),
+      구단: resolvedTeamFull,
+      팀: resolvedTeamFull,
+      팀명: latestKnownTeamShort || resolvedTeamFull,
+      포지션: profilePosition || "내야수",
+      나이: profileAge,
+      입단년도: profileDraftYear,
+      "입단 연도": profileDraftYear,
+      등록일수: resolvedServiceStr,
+      "현재 연봉": profileSalaryRaw,
+      연봉: salaryByYear[2026] || profileSalaryRaw,
+    });
+  }
+
+  const finalRecords = enrichedRecords;
 
   if (finalRecords.length > 0) {
     const d2024 = mergeRawRecordsForYear(finalRecords, 2024, trimmedName);
     const d2025 = mergeRawRecordsForYear(finalRecords, 2025, trimmedName);
     const d2026 = mergeRawRecordsForYear(finalRecords, 2026, trimmedName);
 
-    const firstRec = finalRecords[0];
-    const resolvedTeam = firstRec.팀 || firstRec.구단 || firstRec.소속 || firstRec.team || foundTeamName || "롯데 자이언츠";
-    const summaryRec = finalRecords.find((r) => {
-      const y = r.연도 || r.시즌 || r.year;
-      return !y && (extractWarFromObject(r) !== 0 || r["핵심 스탯(WAR)"] !== undefined || r["최근 WAR"] !== undefined || r["현재 연봉"] !== undefined);
-    }) || finalRecords[0];
+    const latestMerged = d2026 || d2025 || d2024 || finalRecords[0];
+    const resolvedTeam =
+      KBO_FULL_TEAMS[normalizeKboTeamName(String(latestMerged.구단 || latestMerged.팀 || latestMerged.팀명 || ""))] ||
+      latestMerged.구단 ||
+      latestMerged.팀 ||
+      resolvedTeamFull;
+
+    const latestWarVal =
+      extractWarFromObject(d2026) ||
+      extractWarFromObject(d2025) ||
+      extractWarFromObject(d2024) ||
+      extractWarFromObject(finalRecords[0]);
+
+    const summaryRec: DbRawPlayerRecord = {
+      ...(matchedProfile || {}),
+      ...latestMerged,
+      ...(targetPid ? { playerId: targetPid } : {}),
+      선수명: trimmedName,
+      구단: resolvedTeam,
+      팀: resolvedTeam,
+      포지션: profilePosition || latestMerged.포지션 || latestMerged.POS || "내야수",
+      ...(profileAge > 0 ? { 나이: profileAge } : {}),
+      ...(profileBirth ? { 생년월일: profileBirth } : {}),
+      ...(profileDraftYear ? { 입단년도: profileDraftYear, "입단 연도": profileDraftYear } : {}),
+      ...(profileDraftRank ? { 지명순위: profileDraftRank } : {}),
+      ...(profilePhys ? { "신장/체중": profilePhys } : {}),
+      ...(resolvedServiceStr ? { 등록일수: resolvedServiceStr } : {}),
+      ...(profileSalaryRaw !== undefined ? { "현재 연봉": profileSalaryRaw, 연봉: profileSalaryRaw } : {}),
+      ...(latestWarVal !== 0 ? { WAR: latestWarVal, "최근 WAR": latestWarVal, "핵심 스탯(WAR)": latestWarVal } : {}),
+    };
 
     return {
       success: true,
@@ -1121,10 +1518,10 @@ export function convertDbToPlayer(
   const summaryRec = dbResult.summaryRecord || dbResult.records.find((r) => extractWarFromObject(r) !== 0 || r["핵심 스탯(WAR)"] !== undefined || r["최근 WAR"] !== undefined) || latestRecord;
 
   const name = latestRecord.선수명 || latestRecord.이름 || latestRecord.name || dbResult.playerName || fallbackBase?.name || "선수";
-  const team = latestRecord.팀 || latestRecord.구단 || latestRecord.소속 || dbResult.teamName || fallbackBase?.team || "롯데 자이언츠";
-  const position = cleanPosition(latestRecord.포지션 || fallbackBase?.position || "내야수");
-  const age = parsePlayerAge(latestRecord.나이 ?? latestRecord.age ?? summaryRec?.나이 ?? fallbackBase?.age);
-  const draftInfo = parseDraftYear(latestRecord["입단 연도"] ?? latestRecord["입단연도"] ?? latestRecord.입단연도 ?? summaryRec?.["입단 연도"] ?? fallbackBase?.draftYear);
+  const team = latestRecord.팀 || latestRecord.구단 || latestRecord.소속 || latestRecord.팀명 || dbResult.teamName || fallbackBase?.team || "롯데 자이언츠";
+  const position = cleanPosition(summaryRec?.포지션 || latestRecord.포지션 || latestRecord.POS || fallbackBase?.position || "내야수");
+  const age = parsePlayerAge(latestRecord.나이 ?? latestRecord.age ?? latestRecord.생년월일 ?? summaryRec?.나이 ?? summaryRec?.생년월일 ?? fallbackBase?.age);
+  const draftInfo = parseDraftYear(latestRecord["입단 연도"] ?? latestRecord["입단연도"] ?? latestRecord.입단년도 ?? summaryRec?.["입단 연도"] ?? summaryRec?.입단년도 ?? fallbackBase?.draftYear);
   const rawPidForService =
     getValue(latestRecord, ["playerId", "player_id", "playerid", "선수ID", "ID", "id"]) ??
     getValue(summaryRec, ["playerId", "player_id", "playerid", "선수ID", "ID", "id"]) ??
@@ -1134,26 +1531,42 @@ export function convertDbToPlayer(
   const serviceTime = kboFaService
     ? kboFaService.formatted
     : parseServiceTime(latestRecord["등록일수"] !== undefined ? latestRecord["등록일수"] : (latestRecord.등록일수 ?? summaryRec?.["등록일수"] ?? fallbackBase?.serviceTime));
-  const salaryCurrent = parsePlayerSalary(latestRecord["현재 연봉"] !== undefined ? latestRecord["현재 연봉"] : (latestRecord["현재연봉"] ?? latestRecord.연봉 ?? summaryRec?.["현재 연봉"] ?? fallbackBase?.salaryCurrent));
-  
+
+  // 💡 Profile_DB(2026) 및 Roster_History_DB(26년 이전) 연봉 이력 최우선 조회
+  const dbSalHist = getPlayerSalaryHistoryFromDbSync(name, team, rawPidForService).salaries;
+  const parsedRawCurrentSalary = parsePlayerSalary(
+    summaryRec?.["현재 연봉"] ??
+    summaryRec?.["현재연봉"] ??
+    latestRecord["현재 연봉"] ??
+    latestRecord["현재연봉"] ??
+    latestRecord.연봉 ??
+    summaryRec?.연봉 ??
+    fallbackBase?.salaryCurrent
+  );
+  const salaryCurrent = dbSalHist[2026] || parsedRawCurrentSalary || 0;
+
   const latestAvg = parsePlayerAvg(latestRecord.타율 ?? latestRecord.AVG ?? latestRecord.avg ?? latestRecord.Avg) ?? 0;
   const latestOps = parsePlayerOps(latestRecord.OPS ?? latestRecord.ops ?? latestRecord.Ops) ?? 0;
   const latestHr = parsePlayerHr(latestRecord.홈런 ?? latestRecord.HR ?? latestRecord.hr ?? latestRecord.Hr) ?? 0;
-  
+
   // 투수 최신 지표 확실한 추출
   const latestEra = extractEraFromObject(latestRecord) ?? extractEraFromObject(dbResult.stat2026) ?? extractEraFromObject(summaryRec) ?? extractEraFromObject(fallbackBase) ?? fallbackBase?.stats?.find((s) => s.era !== undefined)?.era;
   const latestWhip = extractWhipFromObject(latestRecord) ?? extractWhipFromObject(dbResult.stat2026) ?? extractWhipFromObject(summaryRec) ?? extractWhipFromObject(fallbackBase) ?? fallbackBase?.stats?.find((s) => s.whip !== undefined)?.whip;
   const latestWls = extractWlsFromObject(latestRecord) ?? extractWlsFromObject(dbResult.stat2026) ?? extractWlsFromObject(summaryRec) ?? extractWlsFromObject(fallbackBase) ?? fallbackBase?.stats?.find((s) => s.wls !== undefined)?.wls;
 
   // 마스터 프로필 객체, 2026 레코드, latestRecord, fallbackBase 순서로 유효한 최신 WAR 추출
-  const dbWar = extractWarFromObject(summaryRec) || extractWarFromObject(dbResult.stat2026) || extractWarFromObject(latestRecord);
+  const dbWar = extractWarFromObject(dbResult.stat2026) || extractWarFromObject(summaryRec) || extractWarFromObject(latestRecord);
   const fallbackWar = fallbackBase?.stats?.[fallbackBase.stats.length - 1]?.war ?? 0;
   const effectiveLatestWar = dbWar !== 0 ? dbWar : fallbackWar;
 
   // 3개년 스탯 조립 (해당 연도 값이 없으면 0 반환)
   const stats: PlayerStat[] = [];
-  
-  const dbSalHist = getPlayerSalaryHistoryFromDbSync(name, team).salaries;
+
+  const toOptionalNum = (val: any): number | undefined => {
+    if (val === undefined || val === null || val === "" || val === "-") return undefined;
+    const n = typeof val === "number" ? val : parseFloat(String(val).replace(/[^0-9.-]/g, ""));
+    return !isNaN(n) ? n : undefined;
+  };
 
   [2024, 2025, 2026].forEach((year) => {
     const raw = (year === 2024 ? dbResult.stat2024 : year === 2025 ? dbResult.stat2025 : dbResult.stat2026);
@@ -1164,14 +1577,22 @@ export function convertDbToPlayer(
       const parsedYWar = parsePlayerWar(raw["핵심 스탯(WAR)"] !== undefined ? raw["핵심 스탯(WAR)"] : (raw["최근 WAR"] ?? raw.WAR ?? raw.war));
       const yWar = (year === 2026 && effectiveLatestWar !== 0) ? effectiveLatestWar : parsedYWar;
       // 💡 Profile_DB(2026) 및 Roster_History_DB(26년 이전) 연봉 최우선 반영
-      let ySalary = dbSalHist[year] || (
+      const ySalary = dbSalHist[year] || (
         year === 2026
-          ? parsePlayerSalary(raw["현재 연봉"] ?? raw["현재연봉"] ?? raw.연봉 ?? raw.salary)
+          ? (parsePlayerSalary(raw["현재 연봉"] ?? raw["현재연봉"] ?? raw.연봉 ?? raw.salary) || salaryCurrent)
           : parsePlayerSalary(raw.연봉 ?? raw.salary)
       );
       const yEra = extractEraFromObject(raw) ?? (year === 2026 ? latestEra : undefined);
       const yWhip = extractWhipFromObject(raw) ?? (year === 2026 ? latestWhip : undefined);
       const yWls = extractWlsFromObject(raw) ?? (year === 2026 ? latestWls : undefined);
+      const yCsRate = extractCsFromObject(raw);
+      const yPb9 = toOptionalNum(getValue(raw, ["PB/9", "Pass/9", "PASS/9", "BLK/9"]));
+      const yRf9 = toOptionalNum(getValue(raw, ["RF9", "rf9", "Rf9", "RF/9"]));
+      const yIso = toOptionalNum(getValue(raw, ["ISO", "ISOP", "iso", "Iso"]));
+      const yPa = toOptionalNum(getValue(raw, ["PA", "타석", "pa"]));
+      const yG = toOptionalNum(getValue(raw, ["G", "경기", "g"]));
+      const yIpRaw = getValue(raw, ["PIT_IP", "IP", "이닝", "ip"]);
+      const yWrcPlus = toOptionalNum(getValue(raw, ["wRC+", "wrc+", "WRC+"]));
 
       stats.push({
         year,
@@ -1182,10 +1603,19 @@ export function convertDbToPlayer(
         era: yEra,
         whip: yWhip,
         wls: yWls,
-        salary: ySalary
+        salary: ySalary,
+        ...(yCsRate !== undefined ? { csRate: yCsRate } : {}),
+        ...(yPb9 !== undefined ? { pb9: yPb9 } : {}),
+        ...(yRf9 !== undefined ? { rf9: yRf9 } : {}),
+        ...(yIso !== undefined ? { iso: yIso } : {}),
+        ...(yPa !== undefined ? { pa: yPa } : {}),
+        ...(yG !== undefined ? { g: yG } : {}),
+        ...(yIpRaw !== undefined && yIpRaw !== "" ? { ip: yIpRaw } : {}),
+        ...(yWrcPlus !== undefined ? { wrcPlus: yWrcPlus } : {}),
       });
     } else {
       const existing = fallbackBase?.stats?.find((s) => s.year === year);
+      const fallbackSal = dbSalHist[year] || (year === 2026 ? salaryCurrent : 0);
       if (existing) {
         stats.push({
           ...existing,
@@ -1193,6 +1623,7 @@ export function convertDbToPlayer(
           era: existing.era ?? (year === 2026 ? latestEra : undefined),
           whip: existing.whip ?? (year === 2026 ? latestWhip : undefined),
           wls: existing.wls ?? (year === 2026 ? latestWls : undefined),
+          salary: dbSalHist[year] || existing.salary || fallbackSal,
         });
       } else {
         stats.push({
@@ -1204,7 +1635,7 @@ export function convertDbToPlayer(
           era: year === 2026 ? latestEra : undefined,
           whip: year === 2026 ? latestWhip : undefined,
           wls: year === 2026 ? latestWls : undefined,
-          salary: year === 2026 ? salaryCurrent : 0
+          salary: fallbackSal
         });
       }
     }
@@ -1660,51 +2091,120 @@ export async function fetchTeamRosterFromDatabase(teamName: string): Promise<DbT
   }
 
   try {
-    let rawList: any[] = [];
-    let fetchSucceeded = false;
+    const targetCanonicalTeam = normalizeKboTeamName(trimmed);
 
-    // 1. 백엔드 프록시 캐시 우선 시도 (로컬 Node/Cloud Run 환경)
-    try {
-      const proxyRes = await fetch(`/api/db/team-roster?team=${encodeURIComponent(trimmed)}`);
-      if (proxyRes.ok) {
-        const proxyJson = await proxyRes.json();
-        if (proxyJson && proxyJson.success && Array.isArray(proxyJson.data) && proxyJson.data.length > 0) {
-          rawList = proxyJson.data;
-          fetchSucceeded = true;
-        }
-      }
-    } catch {
-      // 프록시 호출 실패 시 직접 GAS URL로 진행
+    // ROSTER_HISTORY_GAS_URL에서 Profile_DB, Roster_History_DB, Stat_Master_DB 직접 조회 (메모리 캐시 활용)
+    const [profileRows, rosterHistoryRows, statMasterRows] = await Promise.all([
+      fetchGasSheetRows("Profile_DB"),
+      fetchGasSheetRows("Roster_History_DB"),
+      fetchGasSheetRows("Stat_Master_DB"),
+    ]);
+
+    const effectiveProfileRows = profileRows.length > 0 ? profileRows : profileDbRowsCache;
+    const effectiveRosterRows = rosterHistoryRows.length > 0 ? rosterHistoryRows : rosterHistorySheetCache;
+
+    const cleanPidStr = (val: any): string =>
+      val !== undefined && val !== null ? String(val).trim().replace(/\.0$/, "") : "";
+
+    // playerId 기준으로 Roster_History_DB 및 Stat_Master_DB 사전 인덱싱
+    const rosterByPid = new Map<string, any[]>();
+    for (const r of effectiveRosterRows) {
+      const pid = cleanPidStr(getValue(r, ["playerId", "id"]));
+      if (!pid) continue;
+      const arr = rosterByPid.get(pid);
+      if (arr) arr.push(r);
+      else rosterByPid.set(pid, [r]);
     }
 
-    // 2. 프록시 실패 또는 미지원 환경일 때 구글 Apps Script Web App 직접 호출
-    if (!fetchSucceeded) {
-      const timestamp = new Date().getTime();
-      const shortName = trimmed.replace(/(트윈스|위즈|랜더스|다이노스|베어스|타이거즈|라이온즈|히어로즈|이글스|자이언츠)/g, "").trim();
-      const candidateNames = Array.from(new Set([shortName, trimmed])).filter(Boolean);
+    const statsByPid = new Map<string, any[]>();
+    for (const r of statMasterRows) {
+      const pid = cleanPidStr(getValue(r, ["playerId", "id"]));
+      if (!pid) continue;
+      const arr = statsByPid.get(pid);
+      if (arr) arr.push(r);
+      else statsByPid.set(pid, [r]);
+    }
 
-      for (const name of candidateNames) {
-        try {
-          const url = `https://script.google.com/macros/s/AKfycbzuv-TBMbIKSM0gUPrb3d99kG82BWvKTXrrdOyQhlYvWf1QKOG5dsNNC5xFM74c/exec?team=${encodeURIComponent(name)}&t=${timestamp}`;
-          const response = await fetch(url);
-          if (response.ok) {
-            const json = await response.json();
-            const list = Array.isArray(json?.data) ? json.data : (Array.isArray(json) ? json : []);
-            if (list.length > 0) {
-              rawList = list;
-              fetchSucceeded = true;
-              break;
-            }
-          }
-        } catch (e: any) {
-          console.log(`[DB] '${name}' 직접 조회 시도 안내:`, e?.message);
+    // Profile_DB + Stat_Master_DB 기반으로 구단별 로스터 Raw 목록 조립
+    const rawList: any[] = [];
+    for (const profile of effectiveProfileRows) {
+      const pid = cleanPidStr(getValue(profile, ["playerId", "id"]));
+      const pName = String(getValue(profile, ["선수명", "이름", "name"]) || "").trim();
+      if (!pName) continue;
+
+      const pRoster = pid ? (rosterByPid.get(pid) || []) : [];
+      const pStatsRaw = pid ? (statsByPid.get(pid) || []) : [];
+
+      // 2026년 기준 소속 구단 판정: Roster_History_DB 최신 연도 -> Stat_Master_DB 최신 연도 -> Profile_DB 입단년도
+      let resolved2026TeamShort = "";
+      if (pRoster.length > 0) {
+        const sortedRoster = [...pRoster].sort(
+          (a, b) => Number(getValue(b, ["연도", "year"]) || 0) - Number(getValue(a, ["연도", "year"]) || 0)
+        );
+        const r2026 = sortedRoster.find((r) => Number(getValue(r, ["연도", "year"]) || 0) === 2026) || sortedRoster[0];
+        resolved2026TeamShort = normalizeKboTeamName(String(getValue(r2026, ["팀", "구단", "team"]) || ""));
+      }
+      if (!resolved2026TeamShort && pStatsRaw.length > 0) {
+        const sortedStats = [...pStatsRaw].sort(
+          (a, b) => Number(getValue(b, ["연도", "시즌", "year"]) || 0) - Number(getValue(a, ["연도", "시즌", "year"]) || 0)
+        );
+        const sLatest = sortedStats[0];
+        resolved2026TeamShort = normalizeKboTeamName(String(getValue(sLatest, ["구단", "팀", "팀명", "team"]) || ""));
+      }
+      if (!resolved2026TeamShort) {
+        resolved2026TeamShort = normalizeKboTeamName(String(getValue(profile, ["입단년도", "입단 연도"]) || ""));
+      }
+
+      if (resolved2026TeamShort !== targetCanonicalTeam) continue;
+
+      // 연도별 스탯 병합 (2026, 2025, 2024 및 과거 시즌)
+      const yearsSet = new Set<number>();
+      for (const sr of pStatsRaw) {
+        const y = parseInt(String(getValue(sr, ["연도", "시즌", "year"]) || "").replace(/[^0-9]/g, ""), 10);
+        if (y >= 2000 && y <= 2030) yearsSet.add(y);
+      }
+      const sortedYears = Array.from(yearsSet).sort((a, b) => b - a);
+      const yearlyMerged: any[] = [];
+      for (const y of sortedYears) {
+        const m = mergeRawRecordsForYear(pStatsRaw, y, pName);
+        if (m) {
+          yearlyMerged.push({
+            ...m,
+            year: y,
+            연도: y,
+            war: extractWarFromObject(m),
+          });
         }
       }
+
+      const merged2026 = yearlyMerged.find((m) => m.year === 2026);
+      const merged2025 = yearlyMerged.find((m) => m.year === 2025);
+      const latestMerged = merged2026 || merged2025 || yearlyMerged[0];
+      const latestWar = latestMerged ? extractWarFromObject(latestMerged) : 0;
+
+      rawList.push({
+        ...profile,
+        playerId: pid,
+        선수명: pName,
+        구단: resolved2026TeamShort,
+        팀: resolved2026TeamShort,
+        나이: parsePlayerAge(getValue(profile, ["생년월일", "나이", "age"])),
+        포지션: getValue(profile, ["포지션", "position"]) || latestMerged?.포지션 || latestMerged?.POS || "내야수",
+        "현재 연봉": getValue(profile, ["연봉", "현재 연봉", "현재연봉"]),
+        연봉: getValue(profile, ["연봉", "현재 연봉", "현재연봉"]),
+        입단연도: getValue(profile, ["입단년도", "입단 연도"]),
+        지명순위: getValue(profile, ["지명순위", "지명 순위"]),
+        총등록일수: getValue(profile, ["총_등록일수", "등록일수"]),
+        WAR: latestWar,
+        "핵심 스탯(WAR)": latestWar,
+        stats: yearlyMerged,
+        stat2025: merged2025 || undefined,
+        hitterStats: (merged2025 || latestMerged)?.batterRecord || null,
+        pitcherStats: (merged2025 || latestMerged)?.pitcherRecord || null,
+      });
     }
 
     if (rawList.length > 0) {
-      const targetCanonicalTeam = normalizeKboTeamName(trimmed);
-
       const parsedPlayers: DbTeamPlayer[] = rawList.map((r: any, idx: number) => {
         const pId = String(r.playerId || r.id || `p_${idx}`);
         
@@ -2228,35 +2728,21 @@ export async function savePlayerToDatabase(payload: DbSavePlayerPayload | Record
 }
 
 /**
- * App_data_DB에 등록된 소속 선수 목록을 프록시 및 GAS 직접 fetch를 통해 안정적으로 조회
+ * App_data_DB에 등록된 소속 선수 목록을 ROSTER_HISTORY_GAS_URL에서 직접 조회 (GitHub Pages 정적 환경 호환)
  */
 export async function fetchAppDataFromDatabase(): Promise<Player[]> {
-  const timestamp = new Date().getTime();
-  const isBrowser = typeof window !== "undefined";
-  const proxyUrl = isBrowser ? `/api/db/proxy-gas?sheetName=App_data_DB&type=agency&t=${timestamp}` : `http://localhost:3000/api/db/proxy-gas?sheetName=App_data_DB&type=agency&t=${timestamp}`;
-  const urls = [
-    proxyUrl,
-    `${GAS_DB_URL}?sheetName=App_data_DB&type=agency&t=${timestamp}`
-  ];
-
-  for (const url of urls) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) {
-        const json = await res.json();
-        const list: any[] = Array.isArray(json) ? json : (json?.data || json?.players || json?.records || []);
-        if (list.length > 0) {
-          const mapped: Player[] = [];
-          list.forEach((item, idx) => {
-            const p = mapRawToPlayer(item, idx);
-            if (p) mapped.push(p);
-          });
-          if (mapped.length > 0) return mapped;
-        }
-      }
-    } catch (err) {
-      console.warn(`[fetchAppDataFromDatabase] ${url} fetch error:`, err);
+  try {
+    const list = await fetchGasSheetRows("App_data_DB", { ttlMs: 30 * 1000 });
+    if (list.length > 0) {
+      const mapped: Player[] = [];
+      list.forEach((item, idx) => {
+        const p = mapRawToPlayer(item, idx);
+        if (p) mapped.push(p);
+      });
+      if (mapped.length > 0) return mapped;
     }
+  } catch (err) {
+    console.warn(`[fetchAppDataFromDatabase] ROSTER_HISTORY_GAS_URL fetch error:`, err);
   }
   return [];
 }
@@ -2673,28 +3159,27 @@ async function resolvePlayerIdFromProfileDb(cleanName: string, team?: string): P
     }
   }
 
-  const isBrowser = typeof window !== "undefined";
-  const timestamp = Date.now();
-  const proxyBase = isBrowser ? "/api/db/proxy-gas" : "http://localhost:3000/api/db/proxy-gas";
-
-  // 3) 백엔드 Profile_DB 프록시에서 선수명 조회
+  // 3) ROSTER_HISTORY_GAS_URL에서 Profile_DB 직접 조회 후 재확인 (GitHub Pages 정적 환경 호환)
   try {
-    const res = await fetch(`${proxyBase}?sheetName=Profile_DB&name=${encodeURIComponent(cleanName)}&t=${timestamp}`);
-    if (res.ok) {
-      const data = await res.json();
-      const rows = Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : []);
+    const rows = await fetchGasSheetRows("Profile_DB");
+    if (rows.length > 0) {
+      const refreshedProfile = findPlayerProfileInDbSync(cleanName, team);
+      if (refreshedProfile && refreshedProfile.playerId) {
+        return refreshedProfile.playerId;
+      }
       for (const r of rows) {
         const rName = String(getValue(r, ["선수명", "이름", "name", "Name"]) || "").trim();
         const rawPid = getValue(r, ["playerId", "player_id", "playerid", "선수ID", "id", "ID"]);
         const cleanPid = rawPid !== undefined && rawPid !== null ? String(rawPid).trim().replace(/\.0$/, "") : "";
         if (rName === cleanName && /^\d+$/.test(cleanPid)) {
+          profileNamePidMapCache[cleanName] = cleanPid;
           return cleanPid;
         }
       }
     }
   } catch (_) {}
 
-  // 4) 마지막 대안: fetchPlayerFromDatabase에서 추출
+  // 4) 마지막 대안: Stat_Master_DB 기반 fetchPlayerFromDatabase에서 추출
   try {
     const dbRes = await fetchPlayerFromDatabase(cleanName, team);
     if (dbRes.success && dbRes.records.length > 0) {
@@ -2725,17 +3210,21 @@ export async function fetchPlayerSalaryHistory(
   playerId?: string | number
 ): Promise<Record<number, number>> {
   try {
-    const isBrowser = typeof window !== "undefined";
-    const timestamp = Date.now();
     const cleanName = (name || "").trim();
     if (!cleanName && !playerId) return {};
 
-    // 1. 로컬에 동기화된 Profile_DB + Roster_History_DB 스냅샷에서 즉시 조회
+    // 1. ROSTER_HISTORY_GAS_URL을 통해 최신 Profile_DB 및 Roster_History_DB 캐시 보장 (캐시 유효 시 즉시 반환)
+    await Promise.all([
+      fetchGasSheetRows("Profile_DB"),
+      fetchGasSheetRows("Roster_History_DB"),
+    ]);
+
+    // 2. 동기화된 Profile_DB + Roster_History_DB 캐시에서 연도별 연봉 즉시 조회
     const syncResult = getPlayerSalaryHistoryFromDbSync(cleanName, team, playerId);
     let targetPid = syncResult.playerId;
     const parsedHistory: Record<number, number> = { ...syncResult.salaries };
 
-    // 2. playerId가 아직 없으면 비동기 Profile_DB 리졸버로 확인
+    // 3. playerId가 아직 없으면 비동기 Profile_DB 리졸버로 확인
     if (!targetPid && cleanName) {
       targetPid = await resolvePlayerIdFromProfileDb(cleanName, team);
       if (targetPid) {
@@ -2743,41 +3232,6 @@ export async function fetchPlayerSalaryHistory(
         Object.assign(parsedHistory, retrySync.salaries);
       }
     }
-
-    // 3. 백엔드 /api/db/roster-history 엔드포인트로 최신 시트 데이터 확인 및 병합
-    try {
-      const params = new URLSearchParams();
-      if (cleanName) params.set("name", cleanName);
-      if (team) params.set("team", team);
-      if (targetPid) params.set("playerId", targetPid);
-      params.set("t", String(timestamp));
-
-      const apiUrl = isBrowser
-        ? `/api/db/roster-history?${params.toString()}`
-        : `http://localhost:3000/api/db/roster-history?${params.toString()}`;
-
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 8000);
-      const res = await fetch(apiUrl, { signal: controller.signal });
-      clearTimeout(timeoutId);
-
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.playerId && !targetPid) {
-          targetPid = String(data.playerId).trim();
-        }
-        const historyObj = data?.salaries || data?.salaryHistory;
-        if (historyObj && typeof historyObj === "object" && !Array.isArray(historyObj)) {
-          for (const [yStr, salVal] of Object.entries(historyObj)) {
-            const y = parseInt(yStr, 10);
-            const sal = parsePlayerSalary(salVal);
-            if (y >= 2000 && y <= 2030 && sal > 0) {
-              parsedHistory[y] = sal;
-            }
-          }
-        }
-      }
-    } catch (_) {}
 
     console.log(
       `🔍 [Profile_DB + Roster_History_DB 연동 완료] 선수명: '${cleanName}', 고유 playerId: '${targetPid || "없음"}', 연도별 연봉:`,

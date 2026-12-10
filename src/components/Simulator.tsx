@@ -31,6 +31,7 @@ import {
   fetchPlayerSalaryHistory,
   getPlayerSalaryHistoryFromDbSync,
   fetchTeamWeightsFromDatabase,
+  fetchSamplePlayersFromDatabase,
   DbTeamPlayer
 } from "../services/dbService";
 import {
@@ -867,18 +868,9 @@ export default function Simulator() {
   useEffect(() => {
     const fetchRemoteSamplePlayers = async () => {
       try {
-        const timestamp = new Date().getTime();
-        const url = `https://script.google.com/macros/s/AKfycbzuv-TBMbIKSM0gUPrb3d99kG82BWvKTXrrdOyQhlYvWf1QKOG5dsNNC5xFM74c/exec?sheetName=Sample_Player_DB&t=${timestamp}`;
-        const res = await fetch(url);
-        if (res.ok) {
-          const data = await res.json();
-          let rawList: any[] = [];
-          if (Array.isArray(data)) rawList = data;
-          else if (Array.isArray(data?.data)) rawList = data.data;
-          else if (Array.isArray(data?.records)) rawList = data.records;
-          else if (Array.isArray(data?.players)) rawList = data.players;
+        const rawList = await fetchSamplePlayersFromDatabase();
 
-          if (rawList.length > 0) {
+        if (rawList.length > 0) {
             const mapped = rawList.map((item, idx) => {
               const pName = item["선수명"] || item["name"] || `샘플선수_${idx + 1}`;
               const pTeam = item["소속구단"] || item["구단"] || item["team"] || "가상구단";
@@ -1022,7 +1014,6 @@ export default function Simulator() {
               saveSamplePlayersToStorage(combined);
               return combined;
             });
-          }
         }
       } catch (err) {
         console.log("Sample_Player_DB 조회 안내 (로컬 저장소 유지):", err);

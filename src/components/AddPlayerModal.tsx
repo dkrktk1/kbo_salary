@@ -187,22 +187,20 @@ export function AddPlayerModal({
     setDbNotice(null);
 
     try {
-      // 1. fetch 요청 URL 생성 (name, team, t 파라미터 결합 - Apps Script Web App URL 직접 하드코딩)
-      const timestamp = new Date().getTime();
-      const apiUrl = `https://script.google.com/macros/s/AKfycbzuv-TBMbIKSM0gUPrb3d99kG82BWvKTXrrdOyQhlYvWf1QKOG5dsNNC5xFM74c/exec?name=${encodeURIComponent(trimmedName)}&team=${encodeURIComponent(trimmedTeam)}&t=${timestamp}`;
-      console.log(`🚀 구글 스프레드시트 DB 단일 요청 실행 URL: ${apiUrl}`);
-
-      const response = await fetch(apiUrl);
-      if (!response.ok) {
-        throw new Error(`서버 응답 오류 (HTTP ${response.status})`);
-      }
-
-      const json = await response.json();
-      const rawRecords: any[] = Array.isArray(json?.data) ? json.data : (Array.isArray(json) ? json : []);
+      const dbResult = await fetchPlayerFromDatabase(trimmedName, trimmedTeam);
+      const rawRecords: any[] = dbResult.success
+        ? [
+            ...(dbResult.stat2026 ? [dbResult.stat2026] : []),
+            ...(dbResult.stat2025 ? [dbResult.stat2025] : []),
+            ...(dbResult.stat2024 ? [dbResult.stat2024] : []),
+            ...(dbResult.summaryRecord ? [dbResult.summaryRecord] : []),
+            ...dbResult.records,
+          ]
+        : [];
 
       if (rawRecords.length > 0) {
         // 1. 데이터 수신 확인용 로그
-        const playerData = rawRecords[0];
+        const playerData = dbResult.stat2026 || dbResult.stat2025 || dbResult.summaryRecord || rawRecords[0];
         console.log("📥 API 원본 데이터:", playerData);
 
         // 2. 원시 데이터(Raw Data) 강제 추출 및 로그
